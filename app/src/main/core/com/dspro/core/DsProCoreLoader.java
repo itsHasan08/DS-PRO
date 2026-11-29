@@ -326,15 +326,67 @@ final class DsProCoreLoader {
                 if (am != null) {
                     synchronized (attachedAssetsMap) {
                         if (!Boolean.TRUE.equals(attachedAssetsMap.get(am))) {
-                            Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
-                            addAssetPath.setAccessible(true);
-                            addAssetPath.invoke(am, cachedLegacyAssetPath);
+                            if (!tryAttachLegacyApkAssetsFirst(am, cachedLegacyAssetPath)) {
+                                Method addAssetPath = AssetManager.class.getDeclaredMethod("addAssetPath", String.class);
+                                addAssetPath.setAccessible(true);
+                                addAssetPath.invoke(am, cachedLegacyAssetPath);
+                            }
                             attachedAssetsMap.put(am, Boolean.TRUE);
                         }
                     }
                 }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean tryAttachLegacyApkAssetsFirst(AssetManager am, String vaultPath) {
+        if (Build.VERSION.SDK_INT < 28 || Build.VERSION.SDK_INT >= 30 || am == null || vaultPath == null) {
+            return false;
+        }
+        try {
+            Class<?> apkAssetsCls = Class.forName(/*O*/"android.content.res.ApkAssets"/*O*/);
+            Method loadFromPath = apkAssetsCls.getDeclaredMethod("loadFromPath", String.class);
+            loadFromPath.setAccessible(true);
+            Object vaultAssets = loadFromPath.invoke(null, vaultPath);
+            if (vaultAssets == null) {
+                return false;
+            }
+            Method getApkAssets = AssetManager.class.getDeclaredMethod("getApkAssets");
+            getApkAssets.setAccessible(true);
+            Object[] current = (Object[]) getApkAssets.invoke(am);
+            if (current == null) {
+                return false;
+            }
+            Method getAssetPath = apkAssetsCls.getDeclaredMethod("getAssetPath");
+            getAssetPath.setAccessible(true);
+            for (Object item : current) {
+                if (vaultPath.equals(getAssetPath.invoke(item))) {
+                    return true;
+                }
+            }
+            int insertIdx = current.length;
+            for (int i = 0; i < current.length; i++) {
+                String path = String.valueOf(getAssetPath.invoke(current[i]));
+                if (!path.startsWith(/*O*/"/system/"/*O*/) && !path.startsWith(/*O*/"/vendor/"/*O*/)) {
+                    insertIdx = i;
+                    break;
+                }
+            }
+            Object combined = Array.newInstance(apkAssetsCls, current.length + 1);
+            for (int i = 0; i < insertIdx; i++) {
+                Array.set(combined, i, current[i]);
+            }
+            Array.set(combined, insertIdx, vaultAssets);
+            for (int i = insertIdx; i < current.length; i++) {
+                Array.set(combined, i + 1, current[i]);
+            }
+            Method setApkAssets = AssetManager.class.getDeclaredMethod("setApkAssets", combined.getClass(), boolean.class);
+            setApkAssets.setAccessible(true);
+            setApkAssets.invoke(am, combined, Boolean.TRUE);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 

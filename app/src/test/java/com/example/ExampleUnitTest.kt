@@ -2,6 +2,7 @@ package com.example
 
 import com.example.domain.engine.ApkFileStorageService
 import com.example.domain.engine.ApkProtectionProcessor
+import com.example.domain.engine.ArscSecretShield
 import com.example.domain.engine.AxmlManifestPatcher
 import com.example.domain.engine.AxmlPatchOptions
 import com.example.domain.engine.DexPatcher
@@ -1814,7 +1815,275 @@ class ExampleUnitTest {
             tempDir.deleteRecursively()
         }
     }
+
+    private fun buildSyntheticArscWithStrings(
+        packageName: String,
+        entries: List<Pair<String, String>>,
+    ): ByteArray {
+        fun encodeUtf8StringPool(values: List<String>): ByteArray {
+            val strData = ByteArrayOutputStream()
+            val offsets = IntArray(values.size)
+            for (i in values.indices) {
+                offsets[i] = strData.size()
+                val s = values[i]
+                val utf8 = s.toByteArray(Charsets.UTF_8)
+                strData.write(s.length and 0x7F)
+                strData.write(utf8.size and 0x7F)
+                strData.write(utf8)
+                strData.write(0)
+            }
+            while (strData.size() % 4 != 0) strData.write(0)
+            val dataBytes = strData.toByteArray()
+            val headerSize = 28
+            val stringsStart = headerSize + values.size * 4
+            val totalSize = stringsStart + dataBytes.size
+            val pool = ByteArray(totalSize)
+            val pBuf = ByteBuffer.wrap(pool).order(ByteOrder.LITTLE_ENDIAN)
+            pBuf.putShort(0, 0x0001.toShort()) // RES_STRING_POOL_TYPE
+            pBuf.putShort(2, headerSize.toShort())
+            pBuf.putInt(4, totalSize)
+            pBuf.putInt(8, values.size)
+            pBuf.putInt(12, 0) // styleCount
+            pBuf.putInt(16, 0x00000100) // UTF8_FLAG
+            pBuf.putInt(20, stringsStart)
+            pBuf.putInt(24, 0)
+            for (i in offsets.indices) pBuf.putInt(headerSize + i * 4, offsets[i])
+            System.arraycopy(dataBytes, 0, pool, stringsStart, dataBytes.size)
+            return pool
+        }
+
+        val globalPool = encodeUtf8StringPool(entries.map { it.second })
+        val typePool = encodeUtf8StringPool(listOf("string"))
+        val keyPool = encodeUtf8StringPool(entries.map { it.first })
+
+        val typeHeaderSize = 84
+        val entryCount = entries.size
+        val entriesStart = typeHeaderSize + entryCount * 4
+        val typeDataSize = entryCount * 16
+        val typeChunkSize = entriesStart + typeDataSize
+        val typeChunk = ByteArray(typeChunkSize)
+        val tBuf = ByteBuffer.wrap(typeChunk).order(ByteOrder.LITTLE_ENDIAN)
+        tBuf.putShort(0, 0x0201.toShort()) // RES_TABLE_TYPE_TYPE
+        tBuf.putShort(2, typeHeaderSize.toShort())
+        tBuf.putInt(4, typeChunkSize)
+        tBuf.put(8, 1.toByte()) // id
+        tBuf.put(9, 0.toByte()) // flags = dense
+        tBuf.putInt(12, entryCount)
+        tBuf.putInt(16, entriesStart)
+        tBuf.putInt(20, 64) // ResTable_config.size
+        for (i in 0 until entryCount) {
+            val eOff = i * 16
+            tBuf.putInt(typeHeaderSize + i * 4, eOff)
+            val pos = entriesStart + eOff
+            tBuf.putShort(pos, 8.toShort()) // ResTable_entry size
+            tBuf.putShort(pos + 2, 0.toShort()) // flags
+            tBuf.putInt(pos + 4, i) // key.index
+            tBuf.putShort(pos + 8, 8.toShort()) // Res_value size
+            tBuf.put(pos + 10, 0.toByte())
+            tBuf.put(pos + 11, 0x03.toByte()) // TYPE_STRING
+            tBuf.putInt(pos + 12, i) // global string index
+        }
+
+        val pkgHeaderSize = 288
+        val typeStringsOff = pkgHeaderSize
+        val keyStringsOff = typeStringsOff + typePool.size
+        val pkgSize = pkgHeaderSize + typePool.size + keyPool.size + typeChunk.size
+        val pkgChunk = ByteArray(pkgSize)
+        val pkgBuf = ByteBuffer.wrap(pkgChunk).order(ByteOrder.LITTLE_ENDIAN)
+        pkgBuf.putShort(0, 0x0200.toShort()) // RES_TABLE_PACKAGE_TYPE
+        pkgBuf.putShort(2, pkgHeaderSize.toShort())
+        pkgBuf.putInt(4, pkgSize)
+        pkgBuf.putInt(8, 0x7f)
+        val pkgUtf16 = packageName.toByteArray(Charsets.UTF_16LE)
+        System.arraycopy(pkgUtf16, 0, pkgChunk, 12, minOf(pkgUtf16.size, 254))
+        pkgBuf.putInt(268, typeStringsOff)
+        pkgBuf.putInt(272, 1)
+        pkgBuf.putInt(276, keyStringsOff)
+        pkgBuf.putInt(280, entryCount)
+        pkgBuf.putInt(284, 0)
+        System.arraycopy(typePool, 0, pkgChunk, typeStringsOff, typePool.size)
+        System.arraycopy(keyPool, 0, pkgChunk, keyStringsOff, keyPool.size)
+        System.arraycopy(typeChunk, 0, pkgChunk, keyStringsOff + keyPool.size, typeChunk.size)
+
+        val tableSize = 12 + globalPool.size + pkgChunk.size
+        val arsc = ByteArray(tableSize)
+        val tblBuf = ByteBuffer.wrap(arsc).order(ByteOrder.LITTLE_ENDIAN)
+        tblBuf.putShort(0, 0x0002.toShort()) // RES_TABLE_TYPE
+        tblBuf.putShort(2, 12.toShort())
+        tblBuf.putInt(4, tableSize)
+        tblBuf.putInt(8, 1) // packageCount
+        System.arraycopy(globalPool, 0, arsc, 12, globalPool.size)
+        System.arraycopy(pkgChunk, 0, arsc, 12 + globalPool.size, pkgChunk.size)
+        return arsc
+    }
+
+    @Test
+    fun `firebase arsc secrets properties and raw configs are sealed from static or AI inspection while app_name stays intact`() {
+        val tempDir = Files.createTempDirectory("dspro_firebase_shield_test").toFile()
+        try {
+            val entries = listOf(
+                "app_name" to "My Demo App",
+                "ic_path" to "res/drawable/ic_launcher.xml",
+                "firebase_database_url" to "https://my-secret-prod-default-rtdb.firebaseio.com",
+                "google_api_key" to "AIzaSySecretFirebaseKey1234567890",
+                "google_app_id" to "1:998877665544:android:deadbeef123456",
+                "project_id" to "my-secret-prod-123",
+                "google_storage_bucket" to "my-secret-prod-123.firebasestorage.app",
+                "gcm_defaultSenderId" to "998877665544",
+                "default_web_client_id" to "998877665544-abc.apps.googleusercontent.com",
+                "backend_endpoint" to "https://api.internal.secret/v2",
+            )
+            val rawArsc = buildSyntheticArscWithStrings("com.demo.firebase", entries)
+            assertTrue(ArscSecretShield.isValidArsc(rawArsc))
+
+            val inputApk = File(tempDir, "firebase_input.apk")
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.demo.firebase", debuggable = true, allowBackup = true)
+            val appDex = buildSyntheticDexWithStrings(
+                typeDescriptor = "Lcom/demo/firebase/Api;",
+                secretLiteral = "{\n\"firebase\":\"https://dex-secret.firebaseio.com\"\n}",
+            )
+            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val googleServicesJson = """{"project_info":{"firebase_url":"https://raw-gs.firebaseio.com"}}""".toByteArray(Charsets.UTF_8)
+            val rawCfgJson = """{"api_key":"AIzaSyRawConfigKey1234567890"}""".toByteArray(Charsets.UTF_8)
+
+            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("resources.arsc").apply {
+                    method = ZipEntry.STORED
+                    size = rawArsc.size.toLong()
+                    compressedSize = rawArsc.size.toLong()
+                    crc = CRC32().apply { update(rawArsc) }.value
+                })
+                zip.write(rawArsc)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("firebase-auth.properties"))
+                zip.write("version=22.3.1\n".toByteArray())
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("DebugProbesKt.bin"))
+                zip.write(byteArrayOf(1, 2, 3, 4))
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("google-services.json"))
+                zip.write(googleServicesJson)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("res/raw/firebase_config.json"))
+                zip.write(rawCfgJson)
+                zip.closeEntry()
+            }
+
+            val outApk = File(tempDir, "firebase_protected.apk")
+            val stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = outApk,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.demo.firebase"),
+                config = ProtectionConfig(
+                    antiTampering = true,
+                    dsProDexEncryption = true,
+                    stringEncryption = true,
+                    controlFlowObfuscation = true,
+                    resourceEncryption = true,
+                    disableDebuggable = true,
+                    stripDexDebug = true,
+                ),
+                guardDexBytes = guardDex,
+                coreDexBytes = coreDex,
+            )
+
+            assertEquals(8, stats.redactedArscStringsCount)
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(outApk).first)
+            val offsets = readLocalEntryDataOffsets(outApk)
+            assertEquals(0L, offsets.getValue("resources.arsc") % 4L)
+
+            ZipFile(outApk).use { outZip ->
+                assertTrue(outZip.getEntry("firebase-auth.properties") == null)
+                assertTrue(outZip.getEntry("DebugProbesKt.bin") == null)
+                assertTrue(outZip.getEntry("google-services.json") == null)
+                assertTrue(outZip.getEntry("res/raw/firebase_config.json") == null)
+
+                val outArsc = outZip.getInputStream(outZip.getEntry("resources.arsc")).readBytes()
+                assertTrue(ArscSecretShield.isValidArsc(outArsc))
+                // UI / app identity and asset paths remain intact
+                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "My Demo App"))
+                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "res/drawable/ic_launcher.xml"))
+                // Zero Firebase secrets or URLs remain anywhere in plaintext resources.arsc
+                val leakedMarkers = listOf(
+                    "firebaseio.com",
+                    "AIzaSySecretFirebaseKey1234567890",
+                    "1:998877665544:android:deadbeef123456",
+                    "my-secret-prod-123",
+                    "firebasestorage.app",
+                    "998877665544",
+                    "apps.googleusercontent.com",
+                    "api.internal.secret",
+                )
+                for (marker in leakedMarkers) {
+                    assertFalse("Leaked $marker in redacted resources.arsc", DexPatcher.containsAsciiMarker(outArsc, marker))
+                }
+
+                // Encrypted vault preserves byte-exact original resources.arsc + config files
+                val vaultAssets = decryptResourceVault(outZip, "com.demo.firebase")
+                assertArrayEquals(rawArsc, vaultAssets["resources.arsc"])
+                assertArrayEquals(googleServicesJson, vaultAssets["google-services.json"])
+                assertArrayEquals(rawCfgJson, vaultAssets["res/raw/firebase_config.json"])
+
+                // Core container also encrypted multiline JSON inside DEX losslessly
+                val (_, decryptedDexes) = decryptCorePayloads(outZip, "com.demo.firebase")
+                assertEquals(1, decryptedDexes.size)
+                assertArrayEquals(appDex, decryptedDexes[0])
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `dex string encryption handles multiline json and non-ascii utf8 strings losslessly`() {
+        val multilineSecret = "{\n  \"title\": \"সুরক্ষিত\",\n  \"url\": \"https://edge.dspro.test/auth\"\n}"
+        val rawUtf8 = multilineSecret.toByteArray(Charsets.UTF_8)
+        val totalSize = 512
+        val bytes = ByteArray(totalSize)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        System.arraycopy("dex\n035\u0000".toByteArray(Charsets.US_ASCII), 0, bytes, 0, 8)
+        buf.putInt(32, totalSize)
+        buf.putInt(36, 112)
+        buf.putInt(40, 0x12345678)
+        buf.putInt(56, 1)
+        buf.putInt(60, 112)
+        buf.putInt(112, 220)
+        bytes[220] = multilineSecret.length.toByte()
+        System.arraycopy(rawUtf8, 0, bytes, 221, rawUtf8.size)
+        bytes[221 + rawUtf8.size] = 0
+        DexPatcher.recomputeDexChecksums(bytes)
+
+        val strKey = MessageDigest.getInstance("SHA-256").digest("utf8-str-key".toByteArray())
+        val res = DexPatcher.encryptLiteralStrings(bytes, strKey)
+        assertEquals(1, res.encryptedStringCount)
+        assertFalse(DexPatcher.containsAsciiMarker(res.encryptedDexBytes, "edge.dspro.test"))
+
+        val inflated = inflatePlain(res.compressedPatchBlob)
+        val unlocked = res.encryptedDexBytes.copyOf()
+        DataInputStream(ByteArrayInputStream(inflated)).use { pdis ->
+            assertEquals(1, pdis.readInt())
+            val off = pdis.readInt()
+            val len = pdis.readUnsignedShort()
+            assertEquals(rawUtf8.size, len)
+            DexPatcher.applyAsciiStreamXor(unlocked, off, len, strKey)
+        }
+        assertArrayEquals(bytes, unlocked)
+    }
 }
+
 
 
 

@@ -209,28 +209,26 @@ object DexPatcher {
             val utf16Res = readUleb128(out, itemOff, out.size)
             val utf16Len = utf16Res.value
             val dataStart = utf16Res.nextPos
-            if (utf16Len < 2 || utf16Len > 2048 || dataStart + utf16Len >= out.size) continue
+            if (utf16Len < 2 || dataStart + 2 >= out.size) continue
             if (!seenDataOffsets.add(dataStart)) continue
 
-            // Only encrypt pure printable ASCII (0x20..0x7E) strings whose MUTF-8 length == utf16Len
-            if (out[dataStart + utf16Len].toInt() != 0) continue
-            var purePrintableAscii = true
-            for (k in 0 until utf16Len) {
-                val c = out[dataStart + k].toInt() and 0xFF
-                if (c < 0x20 || c > 0x7E) {
-                    purePrintableAscii = false
-                    break
-                }
+            // Scan exact MUTF-8 byte length up to null terminator (up to 65535 bytes)
+            val maxScan = minOf(out.size, dataStart + 65536)
+            var scanPos = dataStart
+            while (scanPos < maxScan && out[scanPos].toInt() != 0) {
+                scanPos++
             }
-            if (!purePrintableAscii) continue
+            if (scanPos >= maxScan || out[scanPos].toInt() != 0) continue
+            val byteLen = scanPos - dataStart
+            if (byteLen < 2 || byteLen > 65535) continue
 
-            applyAsciiStreamXor(out, dataStart, utf16Len, stringKey, sha256, metaBuf, digestBuf)
+            applyAsciiStreamXor(out, dataStart, byteLen, stringKey, sha256, metaBuf, digestBuf)
             if (patchCount == patchOffsets.size) {
                 patchOffsets = patchOffsets.copyOf(patchCount * 2)
                 patchLengths = patchLengths.copyOf(patchCount * 2)
             }
             patchOffsets[patchCount] = dataStart
-            patchLengths[patchCount] = utf16Len
+            patchLengths[patchCount] = byteLen
             patchCount++
         }
         metaBuf.fill(0)
