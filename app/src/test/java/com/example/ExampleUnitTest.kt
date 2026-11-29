@@ -220,10 +220,92 @@ class ExampleUnitTest {
         }
     }
 
-    private fun decryptCorePayloads(zip: ZipFile, packageName: String): Pair<List<String>, List<ByteArray>> {
+    private data class ExtractedPolySeeds(
+        val coreSeed: ByteArray,
+        val guardSeed: ByteArray,
+        val resSeed: ByteArray,
+        val mixSeed: ByteArray,
+    )
+
+    private fun resolveRealTemplateDex(fileName: String): ByteArray? {
+        val candidates = listOf(
+            File("build/generated/dspro_guard_assets/debug/$fileName"),
+            File("app/build/generated/dspro_guard_assets/debug/$fileName"),
+        )
+        return candidates.firstOrNull { it.exists() }?.readBytes()
+    }
+
+    private fun readSlotOrNull(protectedDex: ByteArray?, templateDex: ByteArray?, sentinel: ByteArray): ByteArray? {
+        if (protectedDex == null || templateDex == null) return null
+        val offset = ApkProtectionProcessor.findPolymorphicSlotOffset(templateDex, sentinel)
+        if (offset < 0 || offset + 32 > protectedDex.size) return null
+        return protectedDex.copyOfRange(offset, offset + 32)
+    }
+
+    private fun extractPolymorphicSeeds(
+        zip: ZipFile,
+        templateCoreDex: ByteArray? = null,
+        templateGuardDex: ByteArray? = null,
+    ): ExtractedPolySeeds {
+        val dexEntries = zip.entries().asSequence()
+            .filter { it.name.matches(Regex("""classes\d*\.dex""")) }
+            .associate { it.name to zip.getInputStream(it).use { s -> s.readBytes() } }
+
+        val protectedCoreDex = dexEntries.values.firstOrNull {
+            DexPatcher.containsAsciiMarker(it, "Lcom/dspro/core/DsProApplication;")
+        }
+        val protectedGuardDex = dexEntries.values.firstOrNull {
+            DexPatcher.containsAsciiMarker(it, "Lcom/dspro/guard/DsProGuardProvider;")
+        }
+
+        val effTemplateCore = templateCoreDex ?: if (protectedCoreDex != null && protectedCoreDex.size > 4096) {
+            resolveRealTemplateDex("ds_pro_core.dex")
+        } else {
+            null
+        }
+        val effTemplateGuard = templateGuardDex ?: if (protectedGuardDex != null && protectedGuardDex.size > 4096) {
+            resolveRealTemplateDex("ds_pro_guard.dex")
+        } else {
+            null
+        }
+
+        val coreSeed = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.CORE_KEY_SENTINEL)
+            ?: ApkProtectionProcessor.CORE_KEY_SENTINEL.copyOf()
+        val guardSeed = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.GUARD_KEY_SENTINEL)
+            ?: ApkProtectionProcessor.GUARD_KEY_SENTINEL.copyOf()
+
+        val coreResSeed = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.RES_KEY_SENTINEL)
+        val guardResSeed = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.RES_KEY_SENTINEL)
+        if (coreResSeed != null && guardResSeed != null) {
+            assertArrayEquals("RES key slot mismatch between core and guard dex", coreResSeed, guardResSeed)
+        }
+        val resSeed = coreResSeed ?: guardResSeed ?: ApkProtectionProcessor.RES_KEY_SENTINEL.copyOf()
+
+        val coreMixSeed = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.MIX_KEY_SENTINEL)
+        val guardMixSeed = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.MIX_KEY_SENTINEL)
+        if (coreMixSeed != null && guardMixSeed != null) {
+            assertArrayEquals("MIX key slot mismatch between core and guard dex", coreMixSeed, guardMixSeed)
+        }
+        val mixSeed = coreMixSeed ?: guardMixSeed ?: ApkProtectionProcessor.MIX_KEY_SENTINEL.copyOf()
+
+        return ExtractedPolySeeds(
+            coreSeed = coreSeed,
+            guardSeed = guardSeed,
+            resSeed = resSeed,
+            mixSeed = mixSeed,
+        )
+    }
+
+    private fun decryptCorePayloads(
+        zip: ZipFile,
+        packageName: String,
+        templateCoreDex: ByteArray? = null,
+        templateGuardDex: ByteArray? = null,
+    ): Pair<List<String>, List<ByteArray>> {
         val containerName = ApkProtectionProcessor.coreContainerAssetPath(packageName)
         val entry = zip.getEntry(containerName)
             ?: throw AssertionError("Missing encrypted DS PRO container $containerName")
+        val seeds = extractPolymorphicSeeds(zip, templateCoreDex, templateGuardDex)
         val coreDexBytes = zip.getInputStream(zip.getEntry("classes.dex")).use { it.readBytes() }
         val sha256 = MessageDigest.getInstance("SHA-256")
         val coreDexSha256 = sha256.digest(coreDexBytes)
@@ -238,19 +320,30 @@ class ExampleUnitTest {
 
         zip.getInputStream(entry).use { rawIn ->
             DataInputStream(rawIn).use { dis ->
-                val salt = ByteArray(16).also { dis.readFully(it) }
+                val maskedSalt = ByteArray(16).also { dis.readFully(it) }
                 val maskedPepper = ByteArray(32).also { dis.readFully(it) }
-                val metaIv = ByteArray(12).also { dis.readFully(it) }
+                val maskedMetaIv = ByteArray(12).also { dis.readFully(it) }
                 val metaLen = dis.readInt()
                 val metaCipher = ByteArray(metaLen).also { dis.readFully(it) }
 
                 val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
                 sha256.reset()
+                sha256.update(seeds.mixSeed)
+                sha256.update(":CM:".toByteArray(Charsets.UTF_8))
                 sha256.update(pkgBytes)
-                sha256.update(":V5M:".toByteArray(Charsets.UTF_8))
+                sha256.update(coreDexSha256, 0, 16)
+                val headerMask = sha256.digest()
+                val salt = ByteArray(16) { k -> (maskedSalt[k].toInt() xor headerMask[k].toInt()).toByte() }
+                val metaIv = ByteArray(12) { k -> (maskedMetaIv[k].toInt() xor headerMask[16 + k].toInt()).toByte() }
+
+                sha256.reset()
+                sha256.update(seeds.coreSeed)
+                sha256.update(pkgBytes)
+                sha256.update(seeds.mixSeed)
                 sha256.update(salt)
                 sha256.update(coreDexSha256)
                 sha256.update(guardDexSha256)
+                sha256.update(":V6M:".toByteArray(Charsets.UTF_8))
                 val bindingMask = sha256.digest()
                 val pepper = ByteArray(32) { i ->
                     (maskedPepper[i].toInt() xor bindingMask[i].toInt()).toByte()
@@ -258,22 +351,28 @@ class ExampleUnitTest {
 
                 sha256.reset()
                 sha256.update(pepper)
+                sha256.update(seeds.coreSeed)
+                sha256.update(seeds.mixSeed)
                 sha256.update(salt)
                 sha256.update(coreDexSha256)
                 sha256.update(guardDexSha256)
                 sha256.update(pkgBytes)
                 var metaKey = sha256.digest()
-                for (round in 0 until 1024) {
+                for (round in 0 until 4096) {
                     sha256.reset()
                     sha256.update(metaKey)
                     sha256.update(pepper)
+                    sha256.update(seeds.mixSeed)
                     sha256.update((round and 0xFF).toByte())
+                    sha256.update(((round ushr 8) and 0xFF).toByte())
                     metaKey = sha256.digest()
                 }
 
                 val metaCipherObj = Cipher.getInstance("AES/GCM/NoPadding")
                 metaCipherObj.init(Cipher.DECRYPT_MODE, SecretKeySpec(metaKey, "AES"), GCMParameterSpec(128, metaIv))
-                val metaPlain = String(metaCipherObj.doFinal(metaCipher), Charsets.UTF_8)
+                val metaBytes = metaCipherObj.doFinal(metaCipher)
+                DexPatcher.polyStreamXor(metaBytes, metaKey, seeds.mixSeed, metaIv, 0x63)
+                val metaPlain = String(metaBytes, Charsets.UTF_8)
 
                 val lines = metaPlain.split("\n")
                 val dexCount = lines[0].trim().toInt()
@@ -290,16 +389,26 @@ class ExampleUnitTest {
                 }
 
                 val dexList = (0 until dexCount).map { idx ->
-                    val iv = ByteArray(12).also { dis.readFully(it) }
+                    val maskedIv = ByteArray(12).also { dis.readFully(it) }
                     val patchLen = dis.readInt()
                     val patchCipher = if (patchLen > 0) ByteArray(patchLen).also { dis.readFully(it) } else null
                     val cLen = dis.readInt()
                     val enc = ByteArray(cLen).also { dis.readFully(it) }
 
+                    sha256.reset()
+                    sha256.update(aesKey)
+                    sha256.update(seeds.mixSeed)
+                    sha256.update((idx and 0xFF).toByte())
+                    sha256.update(((idx ushr 8) and 0xFF).toByte())
+                    val ivMask = sha256.digest()
+                    val iv = ByteArray(12) { k -> (maskedIv[k].toInt() xor ivMask[k].toInt()).toByte() }
+
                     val ivHex = iv.joinToString("") { "%02x".format(it) }
                     sha256.reset()
                     sha256.update(aesKey)
+                    sha256.update(seeds.coreSeed)
                     sha256.update(":DEX:$idx:$ivHex".toByteArray(Charsets.UTF_8))
+                    sha256.update(seeds.mixSeed)
                     sha256.update(coreDexSha256)
                     val entryKey = sha256.digest()
                     val entryKeySpec = SecretKeySpec(entryKey, "AES")
@@ -317,11 +426,13 @@ class ExampleUnitTest {
                         init(Cipher.DECRYPT_MODE, entryKeySpec, GCMParameterSpec(128, iv))
                         doFinal(enc)
                     }
+                    DexPatcher.polyStreamXor(plain, entryKey, seeds.mixSeed, iv, (0x74 + idx) and 0xFF)
                     val restoredDex = if (!isCompressed) plain else inflatePlain(plain)
 
                     if (patchPlain != null) {
                         sha256.reset()
                         sha256.update(entryKey)
+                        sha256.update(seeds.mixSeed)
                         sha256.update(":STR:$idx".toByteArray(Charsets.UTF_8))
                         val strKey = sha256.digest()
                         DataInputStream(ByteArrayInputStream(patchPlain)).use { pdis ->
@@ -347,41 +458,89 @@ class ExampleUnitTest {
         }
     }
 
-    private fun decryptGuardPolicy(zip: ZipFile, packageName: String): List<String> {
+    private fun decryptGuardPolicy(
+        zip: ZipFile,
+        packageName: String,
+        templateCoreDex: ByteArray? = null,
+        templateGuardDex: ByteArray? = null,
+    ): List<String> {
         val guardName = ApkProtectionProcessor.guardConfigAssetPath(packageName)
         val entry = zip.getEntry(guardName)
             ?: throw AssertionError("Missing encrypted Guard policy $guardName")
         val blob = zip.getInputStream(entry).use { it.readBytes() }
         assertTrue(blob.size > 28)
-        val salt = blob.copyOfRange(0, 16)
-        val iv = blob.copyOfRange(16, 28)
-        val saltHex = salt.joinToString("") { "%02x".format(it) }
-        val key = MessageDigest.getInstance("SHA-256").digest(
-            "$packageName:DSPRO_GCFG_KEY:$saltHex".toByteArray(Charsets.UTF_8),
-        )
-        val plain = Cipher.getInstance("AES/GCM/NoPadding").run {
+        val seeds = extractPolymorphicSeeds(zip, templateCoreDex, templateGuardDex)
+        val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(seeds.mixSeed)
+        md.update(":GM:".toByteArray(Charsets.UTF_8))
+        md.update(pkgBytes)
+        val headerMask = md.digest()
+
+        val salt = ByteArray(16) { i -> (blob[i].toInt() xor headerMask[i].toInt()).toByte() }
+        val iv = ByteArray(12) { i -> (blob[16 + i].toInt() xor headerMask[16 + i].toInt()).toByte() }
+
+        md.reset()
+        md.update(seeds.guardSeed)
+        md.update(pkgBytes)
+        md.update(seeds.mixSeed)
+        md.update(salt)
+        md.update(":DSPRO_GCFG_V6:".toByteArray(Charsets.UTF_8))
+        val key = md.digest()
+
+        val plainBytes = Cipher.getInstance("AES/GCM/NoPadding").run {
             init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
-            String(doFinal(blob, 28, blob.size - 28), Charsets.UTF_8)
+            doFinal(blob, 28, blob.size - 28)
         }
-        return plain.trimEnd('\n').split("\n")
+        DexPatcher.polyStreamXor(plainBytes, key, seeds.mixSeed, iv, 0x52)
+        return String(plainBytes, Charsets.UTF_8).trimEnd('\n').split("\n")
     }
 
-    private fun decryptResourceVault(zip: ZipFile, packageName: String): Map<String, ByteArray> {
+    private fun decryptResourceVaultBytes(
+        zip: ZipFile,
+        packageName: String,
+        templateCoreDex: ByteArray? = null,
+        templateGuardDex: ByteArray? = null,
+    ): ByteArray {
         val vaultPath = ApkProtectionProcessor.resourceVaultAssetPath(packageName)
         val entry = zip.getEntry(vaultPath)
             ?: throw AssertionError("Missing encrypted Resource Vault $vaultPath")
         val blob = zip.getInputStream(entry).use { it.readBytes() }
         assertTrue(blob.size > 28)
-        val salt = blob.copyOfRange(0, 16)
-        val iv = blob.copyOfRange(16, 28)
-        val saltHex = salt.joinToString("") { "%02x".format(it) }
-        val key = MessageDigest.getInstance("SHA-256").digest(
-            "$packageName:DSPRO_RES_V1:$saltHex".toByteArray(Charsets.UTF_8),
-        )
+        val seeds = extractPolymorphicSeeds(zip, templateCoreDex, templateGuardDex)
+        val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(seeds.mixSeed)
+        md.update(":RM:".toByteArray(Charsets.UTF_8))
+        md.update(pkgBytes)
+        val headerMask = md.digest()
+
+        val salt = ByteArray(16) { i -> (blob[i].toInt() xor headerMask[i].toInt()).toByte() }
+        val iv = ByteArray(12) { i -> (blob[16 + i].toInt() xor headerMask[16 + i].toInt()).toByte() }
+
+        md.reset()
+        md.update(seeds.resSeed)
+        md.update(pkgBytes)
+        md.update(seeds.mixSeed)
+        md.update(salt)
+        md.update(":DSPRO_RES_V6:".toByteArray(Charsets.UTF_8))
+        val key = md.digest()
+
         val plainZip = Cipher.getInstance("AES/GCM/NoPadding").run {
             init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
             doFinal(blob, 28, blob.size - 28)
         }
+        DexPatcher.polyStreamXor(plainZip, key, seeds.mixSeed, iv, 0x31)
+        return plainZip
+    }
+
+    private fun decryptResourceVault(
+        zip: ZipFile,
+        packageName: String,
+        templateCoreDex: ByteArray? = null,
+        templateGuardDex: ByteArray? = null,
+    ): Map<String, ByteArray> {
+        val plainZip = decryptResourceVaultBytes(zip, packageName, templateCoreDex, templateGuardDex)
         val out = linkedMapOf<String, ByteArray>()
         ZipInputStream(ByteArrayInputStream(plainZip)).use { zis ->
             var ze = zis.nextEntry
@@ -784,13 +943,29 @@ class ExampleUnitTest {
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/stub/StubApp;"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "isEmulator"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "XposedBridge"))
-        // Verify compile-time XOR obfuscation hid sensitive runtime strings from plaintext DEX inspection
+        // Verify compile-time xorshift XOR obfuscation hid sensitive runtime strings & domain separators from plaintext DEX inspection
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "blackdex"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "/proc/self/maps"))
-        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":V5M:"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "/proc/self/wchan"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "ptrace_stop"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "lspatch"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "frida-gadget"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "sPackageManager"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":V6M:"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":CM:"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":RM:"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":DSPRO_RES_V6:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "blackdex"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "/proc/self/maps"))
-        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_GCFG_KEY:"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "/proc/self/wchan"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "ptrace_stop"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "lspatch"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "frida-gadget"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "sPackageManager"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":GM:"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":RM:"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_GCFG_V6:"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_RES_V6:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "com.android.vending"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "ro.boot.verifiedbootstate"))
         assertFalse("Stop-the-world getAllStackTraces must not remain in core dex", DexPatcher.containsAsciiMarker(coreBytes, "getAllStackTraces"))
@@ -866,7 +1041,7 @@ class ExampleUnitTest {
                 assertEquals(AxmlManifestPatcher.CORE_APP_CLASS, shellApp)
                 assertEquals(AxmlManifestPatcher.CORE_FACTORY_CLASS, shellFactory)
 
-                val (metaLines, decryptedDexes) = decryptCorePayloads(zip, "com.dspro.protection")
+                val (metaLines, decryptedDexes) = decryptCorePayloads(zip, "com.dspro.protection", coreBytes, guardBytes)
                 assertEquals("androidx.core.app.CoreComponentFactory", metaLines[2].trim())
                 assertEquals("1", metaLines[4].trim())
                 assertEquals("S1", metaLines[7].trim())
@@ -878,8 +1053,20 @@ class ExampleUnitTest {
                 assertTrue(summary != null && summary.hasGuardProvider && summary.hasCoreProtection && !summary.isDebuggable)
                 assertEquals("DS 专业版", summary?.protectionIdentifier)
 
-                assertArrayEquals(coreBytes, zip.getInputStream(zip.getEntry("classes.dex")).readBytes())
-                assertArrayEquals(guardBytes, zip.getInputStream(zip.getEntry("classes2.dex")).readBytes())
+                val outCoreDex = zip.getInputStream(zip.getEntry("classes.dex")).readBytes()
+                val outGuardDex = zip.getInputStream(zip.getEntry("classes2.dex")).readBytes()
+                assertTrue(DexPatcher.isValidDex(outCoreDex))
+                assertTrue(DexPatcher.isValidDex(outGuardDex))
+                assertFalse("Protected core DEX must be polymorphic/hardened vs template", outCoreDex.contentEquals(coreBytes))
+                assertFalse("Protected guard DEX must be polymorphic/hardened vs template", outGuardDex.contentEquals(guardBytes))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.CORE_KEY_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.MIX_KEY_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.GUARD_KEY_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.MIX_KEY_SENTINEL))
+                val (_, extraStripCore) = DexPatcher.stripDebugInfo(outCoreDex)
+                val (_, extraStripGuard) = DexPatcher.stripDebugInfo(outGuardDex)
+                assertEquals(0, extraStripCore.debugInfosCleared + extraStripCore.sourceFilesCleared)
+                assertEquals(0, extraStripGuard.debugInfosCleared + extraStripGuard.sourceFilesCleared)
 
                 // Critical regression check: self-protected DS PRO must preserve its own bundled assets/ds_pro_*.dex
                 val preservedCoreEntry = zip.getEntry("assets/ds_pro_core.dex")
@@ -1433,16 +1620,8 @@ class ExampleUnitTest {
                 assertTrue(summary?.allowsBackup == true)
                 assertTrue(summary?.hasGuardProvider == true)
 
-                // Decrypt the dspro_res.bin vault APK and verify STORED compression methods + exact contents
-                val vaultBlob = zip.getInputStream(zip.getEntry("assets/dspro_res.bin")).use { it.readBytes() }
-                val salt = vaultBlob.copyOfRange(0, 16)
-                val iv = vaultBlob.copyOfRange(16, 28)
-                val saltHex = salt.joinToString("") { "%02x".format(it) }
-                val key = MessageDigest.getInstance("SHA-256").digest("com.assist.target:DSPRO_RES_V1:$saltHex".toByteArray(Charsets.UTF_8))
-                val plainVaultApk = Cipher.getInstance("AES/GCM/NoPadding").run {
-                    init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
-                    doFinal(vaultBlob, 28, vaultBlob.size - 28)
-                }
+                // Decrypt the dspro_res.bin vault APK using V6 polymorphic helper and verify STORED methods + contents
+                val plainVaultApk = decryptResourceVaultBytes(zip, "com.assist.target")
                 val vaultFile = File(tempDir, "decrypted_vault.apk").apply { writeBytes(plainVaultApk) }
                 ZipFile(vaultFile).use { vaultZip ->
                     assertTrue(vaultZip.getEntry("AndroidManifest.xml") != null)
@@ -2081,6 +2260,335 @@ class ExampleUnitTest {
             DexPatcher.applyAsciiStreamXor(unlocked, off, len, strKey)
         }
         assertArrayEquals(bytes, unlocked)
+    }
+
+    @Test
+    fun `real app-debug apk protected output strips all version and build telemetry metadata`() {
+        val candidateApks = listOf(
+            File("build/outputs/apk/debug/app-debug.apk"),
+            File("app/build/outputs/apk/debug/app-debug.apk"),
+        )
+        val realApk = candidateApks.firstOrNull { it.exists() } ?: return
+        val candidateGuardDex = listOf(
+            File("build/generated/dspro_guard_assets/debug/ds_pro_guard.dex"),
+            File("app/build/generated/dspro_guard_assets/debug/ds_pro_guard.dex"),
+        )
+        val realGuardDex = candidateGuardDex.firstOrNull { it.exists() } ?: return
+        val candidateCoreDex = listOf(
+            File("build/generated/dspro_guard_assets/debug/ds_pro_core.dex"),
+            File("app/build/generated/dspro_guard_assets/debug/ds_pro_core.dex"),
+        )
+        val realCoreDex = candidateCoreDex.firstOrNull { it.exists() } ?: return
+
+        val tempDir = Files.createTempDirectory("dspro_real_audit_test").toFile()
+        try {
+            val outApk = File(tempDir, "audited.apk")
+            ApkProtectionProcessor.transformApkArchive(
+                inputFile = realApk,
+                outputFile = outApk,
+                analysis = sampleApk(realApk.absolutePath).copy(packageName = "com.dspro.protection"),
+                config = ProtectionConfig(
+                    detectRoot = true,
+                    antiTampering = true,
+                    antiDump = true,
+                    dexIntegrityProtection = true,
+                    dsProDexEncryption = true,
+                    stringEncryption = true,
+                    controlFlowObfuscation = true,
+                    resourceEncryption = true,
+                    disableDebuggable = true,
+                    stripDexDebug = true,
+                ),
+                guardDexBytes = realGuardDex.readBytes(),
+                coreDexBytes = realCoreDex.readBytes(),
+            )
+
+            ZipFile(outApk).use { zip ->
+                val names = zip.entries().asSequence().map { it.name }.toList()
+                assertTrue(
+                    "Unexpected .version leak: ${names.filter { it.endsWith(".version") }}",
+                    names.none { it.startsWith("META-INF/") && it.endsWith(".version") },
+                )
+                assertFalse(names.contains("DebugProbesKt.bin"))
+                assertFalse(names.contains("kotlin-tooling-metadata.json"))
+                assertFalse(names.contains("META-INF/version-control-info.textproto"))
+                assertTrue(names.none { it.startsWith("META-INF/proguard/") || it.startsWith("META-INF/maven/") })
+
+                val outArsc = zip.getInputStream(zip.getEntry("resources.arsc")).readBytes()
+                assertTrue(ArscSecretShield.isValidArsc(outArsc))
+                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "DS PRO"))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `guard-only protection seals firebase arsc version files res_xml stored flutter env and large js bundles`() {
+        val tempDir = Files.createTempDirectory("dspro_full_leak_audit").toFile()
+        try {
+            val entries = listOf(
+                "app_name" to "Demo Firebase App",
+                "firebase_database_url" to "https://prod-chat-rtdb.firebaseio.com",
+                "google_api_key" to "AIzaSyGuardOnlyKey1234567890",
+                "google_app_id" to "1:554433221100:android:cafe12345678",
+                "project_id" to "prod-chat-99",
+                "google_storage_bucket" to "gs://prod-chat-99.appspot.com",
+                "admob_banner_id" to "ca-app-pub-3940256099942544/6300978111",
+                "telegram_bot" to "123456789:AAHd1234567890abcdefghijklmnopqr",
+                "hosting_host" to "https://prod-chat-99.web.app",
+                "raw_server_ip" to "45.77.12.90:8443/api",
+            )
+            val rawArsc = buildSyntheticArscWithStrings("com.chat.firebase", entries)
+            val inputApk = File(tempDir, "leak_target.apk")
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.chat.firebase", debuggable = true, allowBackup = true)
+            val appDex = buildSyntheticDexWithStrings("Lcom/chat/firebase/Main;", "https://api.chat.example/auth")
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+
+            val remoteCfgXml = "<defaults><entry><key>endpoint</key><value>https://rc.chat.example</value></entry></defaults>".toByteArray()
+            val netSecXml = "<network-security-config><base-config/></network-security-config>".toByteArray()
+            val largeJsBundle = buildString {
+                append("var x = 1;\n".repeat(60000)) // ~600 KB (> 512 KB previous limit)
+                append("const firebaseConfig = { databaseURL: \"https://bundle-secret.firebaseio.com\", apiKey: \"AIzaSyBundleKey9999999999999\" };")
+            }.toByteArray(Charsets.UTF_8)
+            assertTrue(largeJsBundle.size > 512 * 1024)
+            val flutterEnv = "API_URL=https://flutter-secret.supabase.co\nAPI_KEY=secret123".toByteArray()
+            val flutterKernel = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+
+            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("resources.arsc").apply {
+                    method = ZipEntry.STORED
+                    size = rawArsc.size.toLong()
+                    compressedSize = rawArsc.size.toLong()
+                    crc = CRC32().apply { update(rawArsc) }.value
+                })
+                zip.write(rawArsc)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("META-INF/com.google.android.gms_play-services-auth.version"))
+                zip.write("21.0.0\n".toByteArray())
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("META-INF/version-control-info.textproto"))
+                zip.write("repository: https://github.com/private/repo\n".toByteArray())
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("play-services-base.properties"))
+                zip.write("version=18.3.0\n".toByteArray())
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("res/xml/remote_config_defaults.xml"))
+                zip.write(remoteCfgXml)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("res/xml/network_security_config.xml"))
+                zip.write(netSecXml)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("assets/index.android.bundle").apply {
+                    method = ZipEntry.STORED
+                    size = largeJsBundle.size.toLong()
+                    compressedSize = largeJsBundle.size.toLong()
+                    crc = CRC32().apply { update(largeJsBundle) }.value
+                })
+                zip.write(largeJsBundle)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("assets/flutter_assets/.env"))
+                zip.write(flutterEnv)
+                zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("assets/flutter_assets/kernel_blob.bin"))
+                zip.write(flutterKernel)
+                zip.closeEntry()
+            }
+
+            val outApk = File(tempDir, "guard_only_sealed.apk")
+            // Even when ONLY Runtime Guard (Modified Guard) is active without resourceEncryption or dsProDexEncryption:
+            val stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = outApk,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.chat.firebase"),
+                config = ProtectionConfig(antiTampering = true),
+                guardDexBytes = guardDex,
+            )
+
+            assertEquals(9, stats.redactedArscStringsCount)
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(outApk).first)
+
+            ZipFile(outApk).use { outZip ->
+                assertTrue(outZip.getEntry("META-INF/com.google.android.gms_play-services-auth.version") == null)
+                assertTrue(outZip.getEntry("META-INF/version-control-info.textproto") == null)
+                assertTrue(outZip.getEntry("play-services-base.properties") == null)
+                assertTrue(outZip.getEntry("res/xml/remote_config_defaults.xml") == null)
+                assertTrue(outZip.getEntry("assets/index.android.bundle") == null)
+                assertTrue(outZip.getEntry("assets/flutter_assets/.env") == null)
+
+                // Manifest-critical XML and Flutter engine binary remain accessible
+                assertArrayEquals(netSecXml, outZip.getInputStream(outZip.getEntry("res/xml/network_security_config.xml")).readBytes())
+                assertArrayEquals(flutterKernel, outZip.getInputStream(outZip.getEntry("assets/flutter_assets/kernel_blob.bin")).readBytes())
+
+                val outArsc = outZip.getInputStream(outZip.getEntry("resources.arsc")).readBytes()
+                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "Demo Firebase App"))
+                listOf(
+                    "prod-chat-rtdb.firebaseio.com",
+                    "AIzaSyGuardOnlyKey1234567890",
+                    "1:554433221100:android:cafe12345678",
+                    "prod-chat-99",
+                    "ca-app-pub-3940256099942544",
+                    "AAHd1234567890",
+                    "prod-chat-99.web.app",
+                    "45.77.12.90:8443",
+                ).forEach { secret ->
+                    assertFalse("Leaked $secret in resources.arsc", DexPatcher.containsAsciiMarker(outArsc, secret))
+                }
+
+                val vault = decryptResourceVault(outZip, "com.chat.firebase")
+                assertArrayEquals(rawArsc, vault["resources.arsc"])
+                assertArrayEquals(remoteCfgXml, vault["res/xml/remote_config_defaults.xml"])
+                assertArrayEquals(largeJsBundle, vault["assets/index.android.bundle"])
+                assertArrayEquals(flutterEnv, vault["assets/flutter_assets/.env"])
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `two protected builds produce distinct polymorphic keys and cross-decryption or legacy v5 keys fail`() {
+        val candidateApks = listOf(
+            File("build/outputs/apk/debug/app-debug.apk"),
+            File("app/build/outputs/apk/debug/app-debug.apk"),
+        )
+        val realApk = candidateApks.firstOrNull { it.exists() } ?: return
+        val coreBytes = resolveRealTemplateDex("ds_pro_core.dex") ?: return
+        val guardBytes = resolveRealTemplateDex("ds_pro_guard.dex") ?: return
+
+        val tempDir = Files.createTempDirectory("dspro_v6_polymorphic_test").toFile()
+        try {
+            val inputCopy = File(tempDir, "poly_input.apk")
+            ZipFile(realApk).use { srcZip ->
+                ZipOutputStream(FileOutputStream(inputCopy)).use { dstZip ->
+                    srcZip.entries().asSequence().forEach { ze ->
+                        if (ze.isDirectory) return@forEach
+                        dstZip.putNextEntry(ZipEntry(ze.name))
+                        srcZip.getInputStream(ze).use { it.copyTo(dstZip) }
+                        dstZip.closeEntry()
+                    }
+                    dstZip.putNextEntry(ZipEntry("assets/secret_endpoint.json"))
+                    dstZip.write("""{"endpoint":"https://vault.v6.example/api"}""".toByteArray(Charsets.UTF_8))
+                    dstZip.closeEntry()
+                }
+            }
+
+            val out1 = File(tempDir, "poly_out_1.apk")
+            val out2 = File(tempDir, "poly_out_2.apk")
+            val analysis = sampleApk(inputCopy.absolutePath).copy(packageName = "com.dspro.protection")
+            val config = ProtectionConfig(
+                detectRoot = true,
+                detectDebugger = true,
+                antiTampering = true,
+                antiDump = true,
+                dexIntegrityProtection = true,
+                dsProDexEncryption = true,
+                stringEncryption = true,
+                controlFlowObfuscation = true,
+                resourceEncryption = true,
+                disableDebuggable = true,
+                stripDexDebug = true,
+            )
+
+            ApkProtectionProcessor.transformApkArchive(inputCopy, out1, analysis, config, guardBytes, coreBytes)
+            ApkProtectionProcessor.transformApkArchive(inputCopy, out2, analysis, config, guardBytes, coreBytes)
+
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(out1).first)
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(out2).first)
+
+            ZipFile(out1).use { zip1 ->
+                ZipFile(out2).use { zip2 ->
+                    val dex1Core = zip1.getInputStream(zip1.getEntry("classes.dex")).readBytes()
+                    val dex2Core = zip2.getInputStream(zip2.getEntry("classes.dex")).readBytes()
+                    val dex1Guard = zip1.getInputStream(zip1.getEntry("classes2.dex")).readBytes()
+                    val dex2Guard = zip2.getInputStream(zip2.getEntry("classes2.dex")).readBytes()
+
+                    assertFalse("Core DEX should differ across builds", dex1Core.contentEquals(dex2Core))
+                    assertFalse("Guard DEX should differ across builds", dex1Guard.contentEquals(dex2Guard))
+
+                    val seeds1 = extractPolymorphicSeeds(zip1, coreBytes, guardBytes)
+                    val seeds2 = extractPolymorphicSeeds(zip2, coreBytes, guardBytes)
+                    assertFalse(seeds1.coreSeed.contentEquals(seeds2.coreSeed))
+                    assertFalse(seeds1.guardSeed.contentEquals(seeds2.guardSeed))
+                    assertFalse(seeds1.resSeed.contentEquals(seeds2.resSeed))
+                    assertFalse(seeds1.mixSeed.contentEquals(seeds2.mixSeed))
+
+                    // Both builds decrypt cleanly with their own polymorphic seeds
+                    assertTrue(decryptGuardPolicy(zip1, "com.dspro.protection", coreBytes, guardBytes)[0].toInt() > 0)
+                    assertTrue(decryptCorePayloads(zip1, "com.dspro.protection", coreBytes, guardBytes).second.isNotEmpty())
+                    assertTrue(decryptResourceVault(zip1, "com.dspro.protection", coreBytes, guardBytes).isNotEmpty())
+                    assertTrue(decryptCorePayloads(zip2, "com.dspro.protection", coreBytes, guardBytes).second.isNotEmpty())
+                    assertTrue(decryptGuardPolicy(zip2, "com.dspro.protection", coreBytes, guardBytes).isNotEmpty())
+                    assertTrue(decryptResourceVault(zip2, "com.dspro.protection", coreBytes, guardBytes).isNotEmpty())
+
+                    // Cross-build decryption (using build 1's loader DEXes against build 2's vaults) MUST fail
+                    val tempCrossApk = File(tempDir, "cross.apk")
+                    ZipOutputStream(FileOutputStream(tempCrossApk)).use { zout ->
+                        zip2.entries().asSequence().forEach { ze ->
+                            if (ze.isDirectory) return@forEach
+                            zout.putNextEntry(ZipEntry(ze.name))
+                            val bytes = when (ze.name) {
+                                "classes.dex" -> dex1Core
+                                "classes2.dex" -> dex1Guard
+                                else -> zip2.getInputStream(ze).readBytes()
+                            }
+                            zout.write(bytes)
+                            zout.closeEntry()
+                        }
+                    }
+                    ZipFile(tempCrossApk).use { crossZip ->
+                        assertTrue(runCatching { decryptCorePayloads(crossZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
+                        assertTrue(runCatching { decryptGuardPolicy(crossZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
+                        assertTrue(runCatching { decryptResourceVault(crossZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
+                    }
+
+                    // Legacy V5 formula MUST fail against V6 resource & guard blobs
+                    val resBlob1 = zip1.getInputStream(zip1.getEntry(ApkProtectionProcessor.RESOURCE_VAULT_ASSET)).readBytes()
+                    val v5ResAttempt = runCatching {
+                        val s = resBlob1.copyOfRange(0, 16)
+                        val iv = resBlob1.copyOfRange(16, 28)
+                        val sHex = s.joinToString("") { "%02x".format(it) }
+                        val k = MessageDigest.getInstance("SHA-256").digest("com.dspro.protection:DSPRO_RES_V1:$sHex".toByteArray(Charsets.UTF_8))
+                        Cipher.getInstance("AES/GCM/NoPadding").run {
+                            init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), GCMParameterSpec(128, iv))
+                            doFinal(resBlob1, 28, resBlob1.size - 28)
+                        }
+                    }
+                    assertTrue(v5ResAttempt.isFailure)
+
+                    val guardBlob1 = zip1.getInputStream(zip1.getEntry(ApkProtectionProcessor.GUARD_POLICY_ASSET)).readBytes()
+                    val v5GuardAttempt = runCatching {
+                        val s = guardBlob1.copyOfRange(0, 16)
+                        val iv = guardBlob1.copyOfRange(16, 28)
+                        val sHex = s.joinToString("") { "%02x".format(it) }
+                        val k = MessageDigest.getInstance("SHA-256").digest("com.dspro.protection:DSPRO_GCFG_KEY:$sHex".toByteArray(Charsets.UTF_8))
+                        Cipher.getInstance("AES/GCM/NoPadding").run {
+                            init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), GCMParameterSpec(128, iv))
+                            doFinal(guardBlob1, 28, guardBlob1.size - 28)
+                        }
+                    }
+                    assertTrue(v5GuardAttempt.isFailure)
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
 

@@ -44,21 +44,53 @@ object ArscSecretShield {
         "gcm_defaultsenderid",
         "default_web_client_id",
         "ga_trackingid",
+        "google_measurement_id",
+        "com_crashlytics_android_build_id",
         "google_maps_key",
         "geo_api_key",
         "places_api_key",
         "admob_app_id",
+        "onesignal_app_id",
+        "onesignal_google_project_number",
+        "mapbox_access_token",
+        "amplitude_api_key",
+        "mixpanel_token",
+        "sentry_dsn",
+        "revenuecat_api_key",
+        "branch_key",
     )
 
     private val SECRET_KEY_SUBSTRINGS = listOf(
-        "firebase_",
+        "firebase",
+        "firestore",
+        "rtdb",
+        "fcm_",
+        "gcm_",
+        "gms_",
         "google_api_key",
         "google_app_id",
         "google_storage_bucket",
+        "google_crash",
+        "google_maps",
+        "google_measurement",
         "default_web_client_id",
         "gcm_defaultsenderid",
         "crash_reporting_api_key",
         "fcm_sender",
+        "database_url",
+        "db_url",
+        "db_key",
+        "db_secret",
+        "storage_bucket",
+        "sender_id",
+        "senderid",
+        "web_client",
+        "server_client",
+        "oauth",
+        "client_id",
+        "app_id",
+        "project_id",
+        "project_number",
         "api_key",
         "apikey",
         "api_secret",
@@ -73,23 +105,54 @@ object ArscSecretShield {
         "private_key",
         "encryption_key",
         "signing_key",
-        "webhook_url",
+        "webhook",
         "base_url",
         "api_url",
+        "api_host",
+        "api_base",
+        "api_endpoint",
+        "rest_url",
+        "graphql",
         "server_url",
         "backend_url",
         "endpoint_url",
         "socket_url",
-        "supabase_url",
-        "supabase_key",
-        "appwrite_endpoint",
-        "appwrite_project",
+        "ws_url",
+        "wss_url",
+        "panel_url",
+        "admin_url",
+        "login_url",
+        "auth_url",
+        "update_url",
+        "bot_token",
+        "telegram",
+        "discord",
+        "razorpay",
+        "stripe",
+        "paytm",
+        "bkash",
+        "nagad",
+        "sslcommerz",
+        "admob",
+        "onesignal",
+        "sentry",
+        "algolia",
+        "cloudinary",
+        "imgbb",
+        "supabase",
+        "appwrite",
+        "pocketbase",
+        "license_key",
+        "bearer",
+        "password",
+        "passwd",
     )
 
     private val SAFE_UI_KEY_PREFIXES = listOf(
         "abc_",
         "mtrl_",
         "m3_",
+        "m3c_",
         "material_",
         "androidx_",
         "common_google_play_services_",
@@ -100,6 +163,10 @@ object ArscSecretShield {
         "character_counter_",
         "clear_text_",
         "password_toggle_",
+        "search_",
+        "tooltip_",
+        "call_notification_",
+        "fcm_fallback_notification_",
     )
 
     private val HARMLESS_URL_HOSTS = listOf(
@@ -109,17 +176,25 @@ object ArscSecretShield {
         "schemas.xmlsoap.org",
         "www.apache.org/licenses",
         "androidx.startup",
+        "play.google.com",
+        "market://",
         "example.org",
         "example.com",
     )
 
-    private val FIREBASE_APP_ID_REGEX = Regex("""^\d+:\d+:(android|ios|web):[0-9a-fA-F]{6,}$""")
+    private val FIREBASE_APP_ID_REGEX = Regex("""\b\d+:\d+:(?:android|ios|web):[0-9a-fA-F]{6,}\b""")
     private val GOOGLE_API_KEY_REGEX = Regex("""AIza[0-9A-Za-z_-]{16,}""")
     private val CLOUD_DOMAIN_REGEX = Regex(
-        """(?i)(firebaseio\.com|firebasedatabase\.app|firebaseapp\.com|firebasestorage\.app|firebasestorage\.googleapis\.com|appspot\.com|cloudfunctions\.net|apps\.googleusercontent\.com|supabase\.co|appwrite\.io)""",
+        """(?i)(firebaseio\.com|firebasedatabase\.app|firebaseapp\.com|firebasestorage\.app|firebasestorage\.googleapis\.com|firestore\.googleapis\.com|identitytoolkit\.googleapis\.com|securetoken\.googleapis\.com|firebaseappcheck\.googleapis\.com|firebaseremoteconfig\.googleapis\.com|firebaseinstallations\.googleapis\.com|fcm\.googleapis\.com|web\.app|appspot\.com|cloudfunctions\.net|run\.app|apps\.googleusercontent\.com|supabase\.co|supabase\.in|appwrite\.io|herokuapp\.com|onrender\.com|workers\.dev|vercel\.app|netlify\.app|amazonaws\.com|cloudfront\.net|azurewebsites\.net|000webhostapp\.com|infinityfreeapp\.com|pythonanywhere\.com|ngrok\.io|ngrok-free\.app|trycloudflare\.com|mongodb\.net|back4app\.io|convex\.cloud|convex\.site)""",
     )
-    private val JWT_REGEX = Regex("""^eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*$""")
-    private val TOKEN_PREFIX_REGEX = Regex("""(sk_live_|sk_test_|pk_live_|ghp_|AKIA[0-9A-Z]{16}|-----BEGIN )""")
+    private val FIREBASE_STORAGE_GS_REGEX = Regex("""(?i)\bgs://[a-z0-9._-]+""")
+    private val ADMOB_ID_REGEX = Regex("""\bca-app-pub-\d{10,}[~/]\d{8,}\b""")
+    private val ANALYTICS_ID_REGEX = Regex("""\b(?:G-[A-Z0-9]{8,}|UA-\d{4,}-\d+)\b""")
+    private val LEGACY_FCM_REGEX = Regex("""\bAAAA[0-9A-Za-z_-]{7}:[0-9A-Za-z_-]{40,}\b""")
+    private val TELEGRAM_BOT_REGEX = Regex("""\b\d{7,12}:AA[0-9A-Za-z_-]{25,}\b""")
+    private val JWT_REGEX = Regex("""eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*""")
+    private val TOKEN_PREFIX_REGEX = Regex("""(sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|rzp_live_|rzp_test_|ghp_|gho_|ghu_|github_pat_|xox[baprs]-|AKIA[0-9A-Z]{16}|-----BEGIN )""")
+    private val BARE_IPV4_ENDPOINT_REGEX = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5}|/[A-Za-z0-9._~/?#&=-]+)""")
 
     private data class ParsedStringPool(
         val startOffset: Int,
@@ -174,8 +249,12 @@ object ArscSecretShield {
         for (idx in 0 until globalPool.strings.size) {
             val value = globalPool.strings[idx]
             val keys = keyMap[idx] ?: emptySet()
-            if (shouldRedact(idx, globalPool.styleCount, value, keys)) {
-                globalPool.strings[idx] = "_"
+            if (shouldRedact(value, keys)) {
+                globalPool.strings[idx] = if (idx < globalPool.styleCount) {
+                    maskPreservingLength(value)
+                } else {
+                    "_"
+                }
                 redactedCount++
                 keys.forEach { redactedKeys += it }
             }
@@ -210,13 +289,19 @@ object ArscSecretShield {
         )
     }
 
+    private fun maskPreservingLength(value: String): String {
+        val chars = CharArray(value.length)
+        for (i in value.indices) {
+            val ch = value[i]
+            chars[i] = if (ch.isWhitespace()) ch else '_'
+        }
+        return String(chars)
+    }
+
     private fun shouldRedact(
-        stringIndex: Int,
-        styleCount: Int,
         value: String,
         keyNames: Set<String>,
     ): Boolean {
-        if (stringIndex < styleCount) return false
         val trimmed = value.trim()
         if (trimmed.length < 2) return false
         if (isResourceFilePath(trimmed)) return false
@@ -292,10 +377,16 @@ object ArscSecretShield {
 
     private fun matchesHardSecretValue(value: String): Boolean {
         return GOOGLE_API_KEY_REGEX.containsMatchIn(value) ||
-            FIREBASE_APP_ID_REGEX.matches(value) ||
+            FIREBASE_APP_ID_REGEX.containsMatchIn(value) ||
             CLOUD_DOMAIN_REGEX.containsMatchIn(value) ||
-            JWT_REGEX.matches(value) ||
-            TOKEN_PREFIX_REGEX.containsMatchIn(value)
+            FIREBASE_STORAGE_GS_REGEX.containsMatchIn(value) ||
+            ADMOB_ID_REGEX.containsMatchIn(value) ||
+            ANALYTICS_ID_REGEX.containsMatchIn(value) ||
+            LEGACY_FCM_REGEX.containsMatchIn(value) ||
+            TELEGRAM_BOT_REGEX.containsMatchIn(value) ||
+            JWT_REGEX.containsMatchIn(value) ||
+            TOKEN_PREFIX_REGEX.containsMatchIn(value) ||
+            BARE_IPV4_ENDPOINT_REGEX.containsMatchIn(value)
     }
 
     private fun collectPackageStringKeys(
@@ -366,7 +457,26 @@ object ArscSecretShield {
                                     keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
                                 }
                             }
-                        } else if ((entryFlags and ENTRY_FLAG_COMPLEX) == 0) {
+                        } else if ((entryFlags and ENTRY_FLAG_COMPLEX) != 0) {
+                            val entrySize = sizeOrKey
+                            if (entrySize < 16 || entryPos + entrySize > subEnd) continue
+                            val keyIdx = buf.getInt(entryPos + 4)
+                            val keyName = keyPool.strings.getOrNull(keyIdx) ?: continue
+                            if (keyName.isEmpty()) continue
+                            val itemCount = buf.getInt(entryPos + 12).coerceIn(0, 4096)
+                            var itemPos = entryPos + entrySize
+                            for (m in 0 until itemCount) {
+                                if (itemPos + 12 > subEnd) break
+                                val dataType = bytes[itemPos + 7].toInt() and 0xFF
+                                if (dataType == TYPE_STRING) {
+                                    val strIdx = buf.getInt(itemPos + 8)
+                                    if (strIdx >= 0) {
+                                        keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                    }
+                                }
+                                itemPos += 12
+                            }
+                        } else {
                             val entrySize = sizeOrKey
                             if (entrySize < 8 || entryPos + entrySize + 8 > subEnd) continue
                             val keyIdx = buf.getInt(entryPos + 4)

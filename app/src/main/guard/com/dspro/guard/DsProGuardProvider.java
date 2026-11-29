@@ -108,7 +108,7 @@ public final class DsProGuardProvider extends ContentProvider {
 
     private static final String POLICY_ASSET = /*O*/"dspro_guard.bin"/*O*/;
     private static final String RESOURCE_VAULT_ASSET = /*O*/"assets/dspro_res.bin"/*O*/;
-    private static final String CORE_LOADER_CLASS = "com.dspro.core.DsProCoreLoader";
+    private static final String CORE_LOADER_CLASS = /*O*/"com.dspro.core.DsProCoreLoader"/*O*/;
     private static volatile boolean watchdogStarted = false;
     private static volatile String pendingWarningTitle = null;
     private static volatile String pendingWarningMessage = null;
@@ -130,11 +130,43 @@ public final class DsProGuardProvider extends ContentProvider {
         Collections.synchronizedMap(new WeakHashMap<AssetManager, Boolean>());
 
     static String _xs(int seed, byte[] data) {
+        int s = seed ^ 0x5A3C96E1;
         byte[] out = new byte[data.length];
         for (int i = 0; i < data.length; i++) {
-            out[i] = (byte) ((data[i] & 0xFF) ^ ((seed + i * 31) & 0xFF));
+            s ^= (s << 13);
+            s ^= (s >>> 17);
+            s ^= (s << 5);
+            int rot = ((s >>> 16) + i * 19) & 0xFF;
+            out[i] = (byte) ((data[i] & 0xFF) ^ (s & 0xFF) ^ rot);
         }
         return new String(out, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] guardKeySlot() {
+        return new byte[] {
+            (byte) 0x7D, (byte) 0xE1, (byte) 0x48, (byte) 0xB3, (byte) 0x16, (byte) 0x9C, (byte) 0x2F, (byte) 0xA4,
+            (byte) 0x59, (byte) 0x0E, (byte) 0xC7, (byte) 0x82, (byte) 0x3B, (byte) 0xF0, (byte) 0x64, (byte) 0xD9,
+            (byte) 0x85, (byte) 0x12, (byte) 0xAA, (byte) 0x4E, (byte) 0xF7, (byte) 0x63, (byte) 0x29, (byte) 0xDC,
+            (byte) 0x05, (byte) 0x91, (byte) 0x3E, (byte) 0xB8, (byte) 0x74, (byte) 0xCA, (byte) 0x1F, (byte) 0x68
+        };
+    }
+
+    private static byte[] resKeySlot() {
+        return new byte[] {
+            (byte) 0xA4, (byte) 0x58, (byte) 0xC1, (byte) 0x2E, (byte) 0x7F, (byte) 0x93, (byte) 0x0B, (byte) 0xD5,
+            (byte) 0x62, (byte) 0xE9, (byte) 0x34, (byte) 0x87, (byte) 0x1C, (byte) 0xB0, (byte) 0x4D, (byte) 0x9A,
+            (byte) 0x26, (byte) 0xF3, (byte) 0x51, (byte) 0x8E, (byte) 0x74, (byte) 0x09, (byte) 0xDA, (byte) 0x65,
+            (byte) 0x3F, (byte) 0xAC, (byte) 0x18, (byte) 0xE2, (byte) 0x91, (byte) 0x47, (byte) 0xC8, (byte) 0x30
+        };
+    }
+
+    private static byte[] mixKeySlot() {
+        return new byte[] {
+            (byte) 0x3C, (byte) 0x89, (byte) 0xF4, (byte) 0x12, (byte) 0x6A, (byte) 0xD1, (byte) 0x47, (byte) 0x9E,
+            (byte) 0x20, (byte) 0x7B, (byte) 0xC6, (byte) 0x53, (byte) 0xE5, (byte) 0x18, (byte) 0x82, (byte) 0xAF,
+            (byte) 0x41, (byte) 0x95, (byte) 0x0E, (byte) 0x67, (byte) 0xBD, (byte) 0x34, (byte) 0xF8, (byte) 0x72,
+            (byte) 0x19, (byte) 0xCA, (byte) 0x56, (byte) 0x8D, (byte) 0x2F, (byte) 0xE3, (byte) 0x04, (byte) 0x71
+        };
     }
 
     private static final class GuardPolicy {
@@ -317,6 +349,9 @@ public final class DsProGuardProvider extends ContentProvider {
         byte[] salt = null;
         byte[] key = null;
         byte[] plainZip = null;
+        byte[] resSeed = null;
+        byte[] mixSeed = null;
+        byte[] headerMask = null;
         try (ZipFile zip = new ZipFile(apkPath)) {
             ZipEntry entry = zip.getEntry(RESOURCE_VAULT_ASSET);
             if (entry == null) {
@@ -335,17 +370,36 @@ public final class DsProGuardProvider extends ContentProvider {
                 crashWithReason(/*O*/"Encrypted resource vault tampered"/*O*/);
                 return;
             }
+            resSeed = resKeySlot();
+            mixSeed = mixKeySlot();
+            byte[] pkgBytes = pkg.getBytes(StandardCharsets.UTF_8);
+            MessageDigest md = MessageDigest.getInstance(/*O*/"SHA-256"/*O*/);
+            md.update(mixSeed);
+            md.update(/*O*/":RM:"/*O*/.getBytes(StandardCharsets.UTF_8));
+            md.update(pkgBytes);
+            headerMask = md.digest();
+
             salt = new byte[16];
             byte[] iv = new byte[12];
-            System.arraycopy(blob, 0, salt, 0, 16);
-            System.arraycopy(blob, 16, iv, 0, 12);
-            String saltHex = toLowerHex(salt);
-            key = MessageDigest.getInstance("SHA-256").digest(
-                (pkg + /*O*/":DSPRO_RES_V1:"/*O*/ + saltHex).getBytes(StandardCharsets.UTF_8)
-            );
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            for (int i = 0; i < 16; i++) {
+                salt[i] = (byte) (blob[i] ^ headerMask[i]);
+            }
+            for (int i = 0; i < 12; i++) {
+                iv[i] = (byte) (blob[16 + i] ^ headerMask[16 + i]);
+            }
+            wipe(headerMask);
+
+            md.reset();
+            md.update(resSeed);
+            md.update(pkgBytes);
+            md.update(mixSeed);
+            md.update(salt);
+            md.update(/*O*/":DSPRO_RES_V6:"/*O*/.getBytes(StandardCharsets.UTF_8));
+            key = md.digest();
+            Cipher cipher = Cipher.getInstance(/*O*/"AES/GCM/NoPadding"/*O*/);
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
             plainZip = cipher.doFinal(blob, 28, blob.length - 28);
+            polyStreamXor(plainZip, key, mixSeed, iv, 0x31);
 
             File cacheDir = context.getCodeCacheDir();
             if (cacheDir == null) {
@@ -401,6 +455,9 @@ public final class DsProGuardProvider extends ContentProvider {
             wipe(salt);
             wipe(key);
             wipe(plainZip);
+            wipe(resSeed);
+            wipe(mixSeed);
+            wipe(headerMask);
         }
     }
 
@@ -477,22 +534,11 @@ public final class DsProGuardProvider extends ContentProvider {
                     return true;
                 }
             }
-            int insertIdx = current.length;
-            for (int i = 0; i < current.length; i++) {
-                String path = String.valueOf(getAssetPath.invoke(current[i]));
-                if (!path.startsWith(/*O*/"/system/"/*O*/) && !path.startsWith(/*O*/"/vendor/"/*O*/)) {
-                    insertIdx = i;
-                    break;
-                }
-            }
             Object combined = java.lang.reflect.Array.newInstance(apkAssetsCls, current.length + 1);
-            for (int i = 0; i < insertIdx; i++) {
+            for (int i = 0; i < current.length; i++) {
                 java.lang.reflect.Array.set(combined, i, current[i]);
             }
-            java.lang.reflect.Array.set(combined, insertIdx, vaultAssets);
-            for (int i = insertIdx; i < current.length; i++) {
-                java.lang.reflect.Array.set(combined, i + 1, current[i]);
-            }
+            java.lang.reflect.Array.set(combined, current.length, vaultAssets);
             Method setApkAssets = AssetManager.class.getDeclaredMethod("setApkAssets", combined.getClass(), boolean.class);
             setApkAssets.setAccessible(true);
             setApkAssets.invoke(am, combined, Boolean.TRUE);
@@ -514,7 +560,7 @@ public final class DsProGuardProvider extends ContentProvider {
                     state = 0x219;
                     break;
                 case 0x219:
-                    if (policy.has(FLAG_ANTI_DUMP) && !coreInitialized && isMemoryDumpDetected(context, false)) {
+                    if (policy.has(FLAG_ANTI_DUMP) && !coreInitialized && isMemoryDumpDetected(context, true)) {
                         crashWithReason(/*O*/"Memory / APK dumper detected"/*O*/);
                     }
                     state = 0x34A;
@@ -580,9 +626,14 @@ public final class DsProGuardProvider extends ContentProvider {
                 while (true) {
                     if (cycle > 0) {
                         try {
-                            long sleepMs = policy.has(FLAG_ANTI_TAMPERING)
-                                ? 350L
-                                : ((cycle < 5) ? 800L : 5000L);
+                            long sleepMs;
+                            if (policy.has(FLAG_ANTI_TAMPERING)) {
+                                sleepMs = 350L;
+                            } else if (policy.has(FLAG_ANTI_DUMP)) {
+                                sleepMs = (cycle < 25) ? 300L : 1000L;
+                            } else {
+                                sleepMs = (cycle < 5) ? 800L : 5000L;
+                            }
                             Thread.sleep(sleepMs);
                         } catch (InterruptedException ignored) {
                             return;
@@ -625,7 +676,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         }
                         boolean coreMonActive = isCoreWatchdogRunning(appContext);
                         if (policy.has(FLAG_ANTI_DUMP) && !coreMonActive) {
-                            boolean deepScan = (cycle % 12 == 0);
+                            boolean deepScan = (cycle < 10) || (cycle % 4 == 0);
                             if (isMemoryDumpDetected(appContext, deepScan)) {
                                 triggerMainCrash(mainHandler, /*O*/"Runtime memory / DEX dump blocked"/*O*/);
                                 return;
@@ -781,6 +832,9 @@ public final class DsProGuardProvider extends ContentProvider {
         byte[] salt = null;
         byte[] keyBytes = null;
         byte[] plain = null;
+        byte[] guardSeed = null;
+        byte[] mixSeed = null;
+        byte[] headerMask = null;
         try (InputStream in = context.getAssets().open(POLICY_ASSET)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream(1024);
             byte[] buf = new byte[4096];
@@ -799,21 +853,41 @@ public final class DsProGuardProvider extends ContentProvider {
         }
 
         try {
+            guardSeed = guardKeySlot();
+            mixSeed = mixKeySlot();
+            byte[] pkgBytes = pkg.getBytes(StandardCharsets.UTF_8);
+            MessageDigest md = MessageDigest.getInstance(/*O*/"SHA-256"/*O*/);
+            md.update(mixSeed);
+            md.update(/*O*/":GM:"/*O*/.getBytes(StandardCharsets.UTF_8));
+            md.update(pkgBytes);
+            headerMask = md.digest();
+
             salt = new byte[16];
             byte[] iv = new byte[12];
-            System.arraycopy(blob, 0, salt, 0, 16);
-            System.arraycopy(blob, 16, iv, 0, 12);
-            String saltHex = toLowerHex(salt);
-            keyBytes = MessageDigest.getInstance("SHA-256").digest(
-                (pkg + /*O*/":DSPRO_GCFG_KEY:"/*O*/ + saltHex).getBytes(StandardCharsets.UTF_8)
-            );
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            for (int i = 0; i < 16; i++) {
+                salt[i] = (byte) (blob[i] ^ headerMask[i]);
+            }
+            for (int i = 0; i < 12; i++) {
+                iv[i] = (byte) (blob[16 + i] ^ headerMask[16 + i]);
+            }
+            wipe(headerMask);
+
+            md.reset();
+            md.update(guardSeed);
+            md.update(pkgBytes);
+            md.update(mixSeed);
+            md.update(salt);
+            md.update(/*O*/":DSPRO_GCFG_V6:"/*O*/.getBytes(StandardCharsets.UTF_8));
+            keyBytes = md.digest();
+
+            Cipher cipher = Cipher.getInstance(/*O*/"AES/GCM/NoPadding"/*O*/);
             cipher.init(
                 Cipher.DECRYPT_MODE,
                 new SecretKeySpec(keyBytes, "AES"),
                 new GCMParameterSpec(128, iv)
             );
             plain = cipher.doFinal(blob, 28, blob.length - 28);
+            polyStreamXor(plain, keyBytes, mixSeed, iv, 0x52);
             String text = new String(plain, StandardCharsets.UTF_8);
             String[] lines = text.split("\n", -1);
             if (lines.length < 3) {
@@ -858,7 +932,61 @@ public final class DsProGuardProvider extends ContentProvider {
             wipe(salt);
             wipe(keyBytes);
             wipe(plain);
+            wipe(guardSeed);
+            wipe(mixSeed);
+            wipe(headerMask);
         }
+    }
+
+    private static void polyStreamXor(byte[] data, byte[] keyBytes, byte[] mixSeed, byte[] iv, int domain) throws Exception {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        MessageDigest sha256 = MessageDigest.getInstance(/*O*/"SHA-256"/*O*/);
+        sha256.update(keyBytes);
+        sha256.update(mixSeed);
+        sha256.update(iv);
+        sha256.update((byte) (domain & 0xFF));
+        byte[] seed = sha256.digest();
+
+        long s0 = readBeLong(seed, 0);
+        long s1 = readBeLong(seed, 8);
+        long s2 = readBeLong(seed, 16);
+        long s3 = readBeLong(seed, 24);
+        wipe(seed);
+
+        final long c1 = 0x9E3779B97F4A7C15L;
+        final long c2 = 0xBF58476D1CE4E5B9L;
+        final long c3 = 0x94D049BB133111EBL;
+
+        int idx = 0;
+        int len = data.length;
+        while (idx < len) {
+            s0 += c1;
+            long z = s0;
+            s1 = Long.rotateLeft(s1, 17) ^ s2;
+            z ^= s1;
+            s2 += s3;
+            s3 = Long.rotateLeft(s3, 45) ^ z;
+            z = (z ^ (z >>> 30)) * c2;
+            z = (z ^ (z >>> 27)) * c3;
+            z ^= (z >>> 31);
+
+            int chunk = Math.min(8, len - idx);
+            for (int b = 0; b < chunk; b++) {
+                int k = (int) ((z >>> (b * 8)) & 0xFFL);
+                data[idx + b] = (byte) (data[idx + b] ^ k);
+            }
+            idx += chunk;
+        }
+    }
+
+    private static long readBeLong(byte[] bytes, int off) {
+        long v = 0L;
+        for (int i = 0; i < 8; i++) {
+            v = (v << 8) | (bytes[off + i] & 0xFFL);
+        }
+        return v;
     }
 
     private static boolean verifyDexStructureQuick(Context context, List<String> expectedEntries) {
@@ -1023,32 +1151,47 @@ public final class DsProGuardProvider extends ContentProvider {
     }
 
     private static boolean isMemoryDumpDetected(Context context, boolean deepScan) {
-        if (isDebuggerAttached() || hasSuspiciousJavaThreadNames() || hasHookedInstrumentation() || hasVirtualContainerHints(context)) {
+        if (isDebuggerAttached() || hasSuspiciousJavaThreadNames() || hasHookedInstrumentation()
+            || hasHookedPackageManager() || hasVirtualContainerHints(context)) {
             return true;
         }
         if (!deepScan) {
             return false;
         }
-        if (hasHookedSystemMethods() || hasSuspiciousProcThreadNames() || hasSuspiciousOpenFds()) {
+        String pkg = (context != null) ? context.getPackageName() : null;
+        if (hasHookedSystemMethods() || hasSuspiciousProcThreadNames() || hasSuspiciousOpenFds(pkg)) {
             return true;
         }
         boolean checkPkgInMaps = false;
         if (context != null && !Process.isIsolated()) {
             String cmdline = readCmdline();
             if (!cmdline.isEmpty()) {
-                String pkg = context.getPackageName();
                 if (pkg != null && !pkg.isEmpty() && !cmdline.startsWith(pkg)) {
                     checkPkgInMaps = true;
                 }
             }
         }
-        if (scanProcMaps(context != null ? context.getPackageName() : null, checkPkgInMaps)) {
+        if (scanProcMaps(pkg, checkPkgInMaps)) {
             return true;
         }
         if (containsFridaListeningPort(/*O*/"/proc/net/tcp"/*O*/)
             || containsFridaListeningPort(/*O*/"/proc/net/tcp6"/*O*/)
-            || containsInFile(/*O*/"/proc/net/unix"/*O*/, /*O*/"frida-agent"/*O*/, /*O*/"frida-server"/*O*/, /*O*/"linjector"/*O*/, /*O*/"libhluda"/*O*/, /*O*/"libflorida"/*O*/, /*O*/"blackdex"/*O*/)) {
+            || containsInFile(/*O*/"/proc/net/unix"/*O*/, /*O*/"frida-agent"/*O*/, /*O*/"frida-server"/*O*/, /*O*/"re.frida"/*O*/, /*O*/"linjector"/*O*/, /*O*/"libhluda"/*O*/, /*O*/"libflorida"/*O*/, /*O*/"blackdex"/*O*/, /*O*/"lspatch"/*O*/)) {
             return true;
+        }
+        return false;
+    }
+
+    private static boolean hasHookedPackageManager() {
+        try {
+            Class<?> atCls = Class.forName(/*O*/"android.app.ActivityThread"/*O*/);
+            Field sPmField = atCls.getDeclaredField(/*O*/"sPackageManager"/*O*/);
+            sPmField.setAccessible(true);
+            Object sPm = sPmField.get(null);
+            if (sPm != null && java.lang.reflect.Proxy.isProxyClass(sPm.getClass())) {
+                return true;
+            }
+        } catch (Throwable ignored) {
         }
         return false;
     }
@@ -1118,18 +1261,27 @@ public final class DsProGuardProvider extends ContentProvider {
                 int count = root.activeCount();
                 Thread[] list = new Thread[count + 16];
                 int n = root.enumerate(list, true);
+                boolean seenGdb = false;
+                boolean seenGmain = false;
                 for (int i = 0; i < n; i++) {
                     Thread th = list[i];
                     if (th == null) continue;
                     String lower = safeLower(th.getName());
                     if (lower.contains(/*O*/"gum-js-loop"/*O*/)
                         || lower.contains(/*O*/"pool-frida"/*O*/)
+                        || lower.contains(/*O*/"frida-thread"/*O*/)
                         || lower.contains(/*O*/"linjector"/*O*/)
                         || lower.contains(/*O*/"blackdex"/*O*/)
                         || lower.contains(/*O*/"fupk3"/*O*/)
-                        || lower.contains(/*O*/"dumpdex"/*O*/)) {
+                        || lower.contains(/*O*/"dumpdex"/*O*/)
+                        || lower.contains(/*O*/"drizzledumper"/*O*/)) {
                         return true;
                     }
+                    if (/*O*/"gdbus"/*O*/.equals(lower)) seenGdb = true;
+                    if (/*O*/"gmain"/*O*/.equals(lower) || /*O*/"pool-spawner"/*O*/.equals(lower)) seenGmain = true;
+                }
+                if (seenGdb && seenGmain) {
+                    return true;
                 }
             }
         } catch (Throwable ignored) {
@@ -1168,6 +1320,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         || cls.contains(/*O*/"sandhook"/*O*/)
                         || cls.contains(/*O*/"xposed"/*O*/)
                         || cls.contains(/*O*/"lsposed"/*O*/)
+                        || cls.contains(/*O*/"lspatch"/*O*/)
                         || cls.contains(/*O*/"dualspace"/*O*/)
                         || cls.contains(/*O*/"clone"/*O*/)) {
                         return true;
@@ -1203,14 +1356,26 @@ public final class DsProGuardProvider extends ContentProvider {
                     || lower.contains(/*O*/"frida-agent"/*O*/)
                     || lower.contains(/*O*/"frida-gadget"/*O*/)
                     || lower.contains(/*O*/"frida-server"/*O*/)
+                    || lower.contains(/*O*/"frida-helper"/*O*/)
+                    || lower.contains(/*O*/"libgadget"/*O*/)
+                    || lower.contains(/*O*/".gadget.so"/*O*/)
                     || lower.contains(/*O*/"re.frida"/*O*/)
                     || lower.contains(/*O*/"memfd:frida"/*O*/)
+                    || lower.contains(/*O*/"libfrida"/*O*/)
                     || lower.contains(/*O*/"libhluda"/*O*/)
                     || lower.contains(/*O*/"hluda-"/*O*/)
                     || lower.contains(/*O*/"libflorida"/*O*/)
                     || lower.contains(/*O*/"florida-"/*O*/)
                     || lower.contains(/*O*/"linjector"/*O*/)
+                    || lower.contains(/*O*/"lspatch"/*O*/)
+                    || lower.contains(/*O*/"liblspatch"/*O*/)
+                    || lower.contains(/*O*/"sigbypass"/*O*/)
+                    || lower.contains(/*O*/"bin.mt.plus"/*O*/)
+                    || lower.contains(/*O*/"cc.binmt"/*O*/)
+                    || lower.contains(/*O*/"npmanager"/*O*/)
+                    || lower.contains(/*O*/"np_hook"/*O*/)
                     || lower.contains(/*O*/"sandhook"/*O*/)
+                    || lower.contains(/*O*/"libyahfa"/*O*/)
                     || lower.contains(/*O*/"libpine"/*O*/)
                     || lower.contains(/*O*/"libepic"/*O*/)
                     || lower.contains(/*O*/"libwhale"/*O*/)
@@ -1221,8 +1386,10 @@ public final class DsProGuardProvider extends ContentProvider {
                     || lower.contains(/*O*/"lspd"/*O*/)
                     || lower.contains(/*O*/"lsposed"/*O*/)
                     || lower.contains(/*O*/"edxposed"/*O*/)
+                    || lower.contains(/*O*/"xposedbridge"/*O*/)
+                    || lower.contains(/*O*/"libxposed"/*O*/)
                     || lower.contains(/*O*/"libriru"/*O*/)
-                    || (lower.contains(/*O*/"/data/local/tmp/"/*O*/) && lower.contains(".so"))) {
+                    || (lower.contains(/*O*/"/data/local/tmp/"/*O*/) && (lower.contains(".so") || lower.contains(".dex")))) {
                     return true;
                 }
             }
@@ -1264,7 +1431,8 @@ public final class DsProGuardProvider extends ContentProvider {
         return false;
     }
 
-    private static boolean hasSuspiciousOpenFds() {
+    private static boolean hasSuspiciousOpenFds(String packageName) {
+        String lowerPkg = packageName != null ? packageName.toLowerCase(Locale.US) : "";
         try {
             File fdDir = new File(/*O*/"/proc/self/fd"/*O*/);
             File[] fds = fdDir.listFiles();
@@ -1276,12 +1444,14 @@ public final class DsProGuardProvider extends ContentProvider {
                 if (path.contains(/*O*/"frida-agent"/*O*/)
                     || path.contains(/*O*/"frida-gadget"/*O*/)
                     || path.contains(/*O*/"frida-server"/*O*/)
+                    || path.contains(/*O*/"libgadget"/*O*/)
                     || path.contains(/*O*/"re.frida"/*O*/)
                     || path.contains(/*O*/"memfd:frida"/*O*/)
                     || path.contains(/*O*/"libhluda"/*O*/)
                     || path.contains(/*O*/"hluda-"/*O*/)
                     || path.contains(/*O*/"libflorida"/*O*/)
                     || path.contains(/*O*/"florida-"/*O*/)
+                    || path.contains(/*O*/"lspatch"/*O*/)
                     || path.contains(/*O*/"blackdex"/*O*/)
                     || path.contains(/*O*/"blackbox"/*O*/)
                     || path.contains(/*O*/"dumpdex"/*O*/)
@@ -1295,7 +1465,9 @@ public final class DsProGuardProvider extends ContentProvider {
                     && (path.contains(/*O*/"/sdcard/"/*O*/)
                         || path.contains(/*O*/"/storage/emulated/"/*O*/)
                         || path.contains(/*O*/"/data/local/tmp/"/*O*/)
-                        || path.contains(/*O*/"/dump"/*O*/))) {
+                        || path.contains(/*O*/"/dump"/*O*/)
+                        || ((path.contains(/*O*/"/data/data/"/*O*/) || path.contains(/*O*/"/data/user/"/*O*/))
+                            && !lowerPkg.isEmpty() && !path.contains(lowerPkg)))) {
                     return true;
                 }
             }
@@ -1311,6 +1483,8 @@ public final class DsProGuardProvider extends ContentProvider {
             if (tasks == null) {
                 return false;
             }
+            boolean seenGdb = false;
+            boolean seenGmain = false;
             for (File task : tasks) {
                 File commFile = new File(task, "comm");
                 if (!commFile.isFile()) continue;
@@ -1320,15 +1494,22 @@ public final class DsProGuardProvider extends ContentProvider {
                         String lower = line.trim().toLowerCase(Locale.US);
                         if (lower.contains(/*O*/"gum-js-loop"/*O*/)
                             || lower.contains(/*O*/"pool-frida"/*O*/)
+                            || lower.contains(/*O*/"frida-thread"/*O*/)
                             || lower.contains(/*O*/"linjector"/*O*/)
                             || lower.contains(/*O*/"blackdex"/*O*/)
                             || lower.contains(/*O*/"fupk3"/*O*/)
-                            || lower.contains(/*O*/"dumpdex"/*O*/)) {
+                            || lower.contains(/*O*/"dumpdex"/*O*/)
+                            || lower.contains(/*O*/"drizzledumper"/*O*/)) {
                             return true;
                         }
+                        if (/*O*/"gdbus"/*O*/.equals(lower)) seenGdb = true;
+                        if (/*O*/"gmain"/*O*/.equals(lower) || /*O*/"pool-spawner"/*O*/.equals(lower)) seenGmain = true;
                     }
                 } catch (Throwable ignored) {
                 }
+            }
+            if (seenGdb && seenGmain) {
+                return true;
             }
         } catch (Throwable ignored) {
         }
@@ -1385,6 +1566,13 @@ public final class DsProGuardProvider extends ContentProvider {
                     }
                     break;
                 }
+            }
+        } catch (Throwable ignored) {
+        }
+        try (BufferedReader reader = new BufferedReader(new FileReader(/*O*/"/proc/self/wchan"/*O*/))) {
+            String wchan = reader.readLine();
+            if (wchan != null && wchan.toLowerCase(Locale.US).contains(/*O*/"ptrace_stop"/*O*/)) {
+                return true;
             }
         } catch (Throwable ignored) {
         }

@@ -653,6 +653,109 @@ object DexPatcher {
         }
     }
 
+    fun patchPolymorphicKeySlots(
+        dexBytes: ByteArray,
+        slotMappings: List<Pair<ByteArray, ByteArray>>,
+    ): Pair<ByteArray, Int> {
+        if (!isValidDex(dexBytes) || slotMappings.isEmpty()) {
+            return dexBytes to 0
+        }
+        val out = dexBytes.copyOf()
+        var patchedSlots = 0
+        val header = byteArrayOf(0x00, 0x03, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00)
+        for ((sentinel, replacement) in slotMappings) {
+            if (sentinel.size != 32 || replacement.size != 32) continue
+            val limit = out.size - 40
+            var foundSlot = false
+            var i = 0x70
+            while (i <= limit) {
+                var match = true
+                for (h in 0 until 8) {
+                    if (out[i + h] != header[h]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) {
+                    for (k in 0 until 32) {
+                        if (out[i + 8 + k] != sentinel[k]) {
+                            match = false
+                            break
+                        }
+                    }
+                }
+                if (match) {
+                    System.arraycopy(replacement, 0, out, i + 8, 32)
+                    foundSlot = true
+                    i += 40
+                } else {
+                    i += 2
+                }
+            }
+            if (foundSlot) patchedSlots++
+        }
+        if (patchedSlots > 0) {
+            recomputeDexChecksums(out)
+        }
+        return out to patchedSlots
+    }
+
+    fun polyStreamXor(
+        data: ByteArray,
+        keyBytes: ByteArray,
+        mixSeed: ByteArray,
+        iv: ByteArray,
+        domain: Int,
+    ) {
+        if (data.isEmpty()) return
+        val sha256 = MessageDigest.getInstance("SHA-256")
+        sha256.update(keyBytes)
+        sha256.update(mixSeed)
+        sha256.update(iv)
+        sha256.update((domain and 0xFF).toByte())
+        val seed = sha256.digest()
+
+        var s0 = readBeLong(seed, 0)
+        var s1 = readBeLong(seed, 8)
+        var s2 = readBeLong(seed, 16)
+        var s3 = readBeLong(seed, 24)
+        seed.fill(0)
+
+        val c1 = 0x9E3779B97F4A7C15UL.toLong()
+        val c2 = 0xBF58476D1CE4E5B9UL.toLong()
+        val c3 = 0x94D049BB133111EBUL.toLong()
+
+        var idx = 0
+        val len = data.size
+        while (idx < len) {
+            s0 += c1
+            var z = s0
+            s1 = java.lang.Long.rotateLeft(s1, 17) xor s2
+            z = z xor s1
+            s2 += s3
+            s3 = java.lang.Long.rotateLeft(s3, 45) xor z
+            z = (z xor (z ushr 30)) * c2
+            z = (z xor (z ushr 27)) * c3
+            z = z xor (z ushr 31)
+
+            val chunk = minOf(8, len - idx)
+            for (b in 0 until chunk) {
+                val shift = b * 8
+                val k = ((z ushr shift) and 0xFFL).toInt()
+                data[idx + b] = (data[idx + b].toInt() xor k).toByte()
+            }
+            idx += chunk
+        }
+    }
+
+    private fun readBeLong(bytes: ByteArray, off: Int): Long {
+        var v = 0L
+        for (i in 0 until 8) {
+            v = (v shl 8) or (bytes[off + i].toLong() and 0xFFL)
+        }
+        return v
+    }
+
     private data class UlebResult(val value: Int, val nextPos: Int)
 
     private fun readUleb128(bytes: ByteArray, start: Int, limit: Int = bytes.size): UlebResult {

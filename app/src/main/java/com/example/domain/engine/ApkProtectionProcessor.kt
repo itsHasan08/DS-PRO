@@ -158,7 +158,7 @@ class ApkProtectionProcessor(
 
         if (config.requiresCoreDexContainer) {
             val parts = buildList {
-                if (config.dsProDexEncryption) add("AES-256-GCM V5 (${stats.encryptedDexCount} DEX)")
+                if (config.dsProDexEncryption) add("AES-256-GCM V6 Polymorphic (${stats.encryptedDexCount} DEX)")
                 if (config.stringEncryption) add("${stats.encryptedStringsCount} strings encrypted")
             }
             steps += ProtectionStepResult(
@@ -311,6 +311,34 @@ class ApkProtectionProcessor(
 
         fun resourceVaultAssetPath(packageName: String): String = RESOURCE_VAULT_ASSET
 
+        val CORE_KEY_SENTINEL = byteArrayOf(
+            0x9E.toByte(), 0x31, 0x7A, 0xC4.toByte(), 0x52, 0x8F.toByte(), 0x19, 0xE6.toByte(),
+            0x4B, 0xD3.toByte(), 0x07, 0x6C, 0xA8.toByte(), 0x25, 0xF1.toByte(), 0x84.toByte(),
+            0x63, 0xBA.toByte(), 0x1D, 0x97.toByte(), 0x4E, 0xC0.toByte(), 0x75, 0x29,
+            0xE8.toByte(), 0x3A, 0x90.toByte(), 0x5F, 0x12, 0xD6.toByte(), 0x8B.toByte(), 0x47,
+        )
+
+        val GUARD_KEY_SENTINEL = byteArrayOf(
+            0x7D, 0xE1.toByte(), 0x48, 0xB3.toByte(), 0x16, 0x9C.toByte(), 0x2F, 0xA4.toByte(),
+            0x59, 0x0E, 0xC7.toByte(), 0x82.toByte(), 0x3B, 0xF0.toByte(), 0x64, 0xD9.toByte(),
+            0x85.toByte(), 0x12, 0xAA.toByte(), 0x4E, 0xF7.toByte(), 0x63, 0x29, 0xDC.toByte(),
+            0x05, 0x91.toByte(), 0x3E, 0xB8.toByte(), 0x74, 0xCA.toByte(), 0x1F, 0x68,
+        )
+
+        val RES_KEY_SENTINEL = byteArrayOf(
+            0xA4.toByte(), 0x58, 0xC1.toByte(), 0x2E, 0x7F, 0x93.toByte(), 0x0B, 0xD5.toByte(),
+            0x62, 0xE9.toByte(), 0x34, 0x87.toByte(), 0x1C, 0xB0.toByte(), 0x4D, 0x9A.toByte(),
+            0x26, 0xF3.toByte(), 0x51, 0x8E.toByte(), 0x74, 0x09, 0xDA.toByte(), 0x65,
+            0x3F, 0xAC.toByte(), 0x18, 0xE2.toByte(), 0x91.toByte(), 0x47, 0xC8.toByte(), 0x30,
+        )
+
+        val MIX_KEY_SENTINEL = byteArrayOf(
+            0x3C, 0x89.toByte(), 0xF4.toByte(), 0x12, 0x6A, 0xD1.toByte(), 0x47, 0x9E.toByte(),
+            0x20, 0x7B, 0xC6.toByte(), 0x53, 0xE5.toByte(), 0x18, 0x82.toByte(), 0xAF.toByte(),
+            0x41, 0x95.toByte(), 0x0E, 0x67, 0xBD.toByte(), 0x34, 0xF8.toByte(), 0x72,
+            0x19, 0xCA.toByte(), 0x56, 0x8D.toByte(), 0x2F, 0xE3.toByte(), 0x04, 0x71,
+        )
+
         fun clearCacheDirectories(
             workDir: File,
             cacheDir: File? = null,
@@ -383,10 +411,8 @@ class ApkProtectionProcessor(
             var originalAppClass = ""
             var originalFactoryClass = ""
             var injectedGuardDexName: String? = null
-            val antiAiShieldActive = config.resourceEncryption ||
-                config.assistEncrypt ||
-                config.stringEncryption ||
-                config.dsProDexEncryption
+            val canMountResourceVault = config.requiresGuardDex || config.requiresCoreDexContainer
+            val antiAiShieldActive = canMountResourceVault
 
             val collectedDex = mutableListOf<Pair<String, ByteArray>>()
             val encryptedResourceAssets = mutableListOf<VaultAssetEntry>()
@@ -446,7 +472,7 @@ class ApkProtectionProcessor(
                             name == "assets/libjiagu.so" ||
                             (replaceGuardArtifacts && name == guardAssetName) ||
                             ((config.requiresAssetVault || antiAiShieldActive) && name == resAssetName) ||
-                            (antiAiShieldActive && isBuildMetadataLeakEntry(name.lowercase()))
+                            (config.activeToggleCount > 0 && isBuildMetadataLeakEntry(name.lowercase()))
                         ) {
                             continue
                         }
@@ -589,7 +615,6 @@ class ApkProtectionProcessor(
 
                     val rawManifest = manifestBytes ?: rawManifestInitial
 
-                    val canMountResourceVault = config.requiresGuardDex || config.requiresCoreDexContainer
                     val shouldWriteResourceVault = canMountResourceVault && encryptedResourceAssets.isNotEmpty()
                     val effectiveInjectGuard = config.requiresRuntimeGuard || (config.requiresAssetVault && encryptedResourceAssets.isNotEmpty())
                     val shouldEmbedIdentifier = config.activeToggleCount > 0
@@ -630,11 +655,78 @@ class ApkProtectionProcessor(
                         }
                     }
 
+                    val rng = SecureRandom()
+                    val candidateCoreSeed = ByteArray(32).also { rng.nextBytes(it) }
+                    val candidateGuardSeed = ByteArray(32).also { rng.nextBytes(it) }
+                    val candidateResSeed = ByteArray(32).also { rng.nextBytes(it) }
+                    val candidateMixSeed = ByteArray(32).also { rng.nextBytes(it) }
+
+                    var workingCoreDex = if (config.requiresCoreDexContainer && coreDexBytes != null) {
+                        coreDexBytes
+                    } else {
+                        null
+                    }
+                    var workingGuardDex = if (effectiveInjectGuard && guardDexBytes != null) {
+                        guardDexBytes
+                    } else {
+                        null
+                    }
+
+                    val hasCoreSlot = workingCoreDex != null && hasPolymorphicSlot(workingCoreDex, CORE_KEY_SENTINEL)
+                    val hasGuardSlot = workingGuardDex != null && hasPolymorphicSlot(workingGuardDex, GUARD_KEY_SENTINEL)
+                    val hasSharedResSlot =
+                        (workingCoreDex != null || workingGuardDex != null) &&
+                            (workingCoreDex == null || hasPolymorphicSlot(workingCoreDex, RES_KEY_SENTINEL)) &&
+                            (workingGuardDex == null || hasPolymorphicSlot(workingGuardDex, RES_KEY_SENTINEL))
+                    val hasSharedMixSlot =
+                        (workingCoreDex != null || workingGuardDex != null) &&
+                            (workingCoreDex == null || hasPolymorphicSlot(workingCoreDex, MIX_KEY_SENTINEL)) &&
+                            (workingGuardDex == null || hasPolymorphicSlot(workingGuardDex, MIX_KEY_SENTINEL))
+
+                    val activeCoreSeed = if (hasCoreSlot) candidateCoreSeed else CORE_KEY_SENTINEL.copyOf()
+                    val activeGuardSeed = if (hasGuardSlot) candidateGuardSeed else GUARD_KEY_SENTINEL.copyOf()
+                    val activeResSeed = if (hasSharedResSlot) candidateResSeed else RES_KEY_SENTINEL.copyOf()
+                    val activeMixSeed = if (hasSharedMixSlot) candidateMixSeed else MIX_KEY_SENTINEL.copyOf()
+
+                    if (workingCoreDex != null) {
+                        val coreSlots = buildList {
+                            if (hasCoreSlot) add(CORE_KEY_SENTINEL to activeCoreSeed)
+                            if (hasSharedResSlot) add(RES_KEY_SENTINEL to activeResSeed)
+                            if (hasSharedMixSlot) add(MIX_KEY_SENTINEL to activeMixSeed)
+                        }
+                        var mutatedCore = if (coreSlots.isNotEmpty()) {
+                            DexPatcher.patchPolymorphicKeySlots(workingCoreDex, coreSlots).first
+                        } else {
+                            workingCoreDex
+                        }
+                        mutatedCore = DexPatcher.stripDebugInfo(mutatedCore).first
+                        mutatedCore = DexPatcher.obfuscateControlFlow(mutatedCore).first
+                        workingCoreDex = mutatedCore
+                    }
+
+                    if (workingGuardDex != null) {
+                        val guardSlots = buildList {
+                            if (hasGuardSlot) add(GUARD_KEY_SENTINEL to activeGuardSeed)
+                            if (hasSharedResSlot) add(RES_KEY_SENTINEL to activeResSeed)
+                            if (hasSharedMixSlot) add(MIX_KEY_SENTINEL to activeMixSeed)
+                        }
+                        var mutatedGuard = if (guardSlots.isNotEmpty()) {
+                            DexPatcher.patchPolymorphicKeySlots(workingGuardDex, guardSlots).first
+                        } else {
+                            workingGuardDex
+                        }
+                        mutatedGuard = DexPatcher.stripDebugInfo(mutatedGuard).first
+                        mutatedGuard = DexPatcher.obfuscateControlFlow(mutatedGuard).first
+                        workingGuardDex = mutatedGuard
+                    }
+
                     if (shouldWriteResourceVault) {
                         onStageProgress?.invoke(63, "Encrypting ${encryptedResourceAssets.size} assist & resource assets...")
                         val resVaultBytes = buildEncryptedResourceVault(
-                            rng = SecureRandom(),
+                            rng = rng,
                             packageName = effectivePackageName,
+                            resSeed = activeResSeed,
+                            mixSeed = activeMixSeed,
                             assetEntries = encryptedResourceAssets,
                         )
                         if (writeZipBytes(countingOut, zipOut, written, resAssetName, resVaultBytes, keepStored = true)) {
@@ -645,16 +737,15 @@ class ApkProtectionProcessor(
                     }
 
                     val sortedOriginalDex = collectedDex.sortedBy { parseDexIndex(it.first) }
-                    if (config.requiresCoreDexContainer && coreDexBytes != null) {
+                    if (config.requiresCoreDexContainer && workingCoreDex != null) {
                         require(sortedOriginalDex.isNotEmpty()) { "No classes.dex found to protect." }
                         onStageProgress?.invoke(72, "Encrypting ${sortedOriginalDex.size} DEX & string tables (AES-GCM)...")
 
-                        val rng = SecureRandom()
                         val sha = MessageDigest.getInstance("SHA-256")
-                        val coreDexSha256 = sha.digest(coreDexBytes)
-                        val guardDexSha256 = if (effectiveInjectGuard && guardDexBytes != null) {
+                        val coreDexSha256 = sha.digest(workingCoreDex)
+                        val guardDexSha256 = if (workingGuardDex != null) {
                             sha.reset()
-                            sha.digest(guardDexBytes)
+                            sha.digest(workingGuardDex)
                         } else {
                             ByteArray(32)
                         }
@@ -670,6 +761,8 @@ class ApkProtectionProcessor(
                             antiTamperingEnabled = config.antiTampering,
                             coreDexSha256 = coreDexSha256,
                             guardDexSha256 = guardDexSha256,
+                            coreSeed = activeCoreSeed,
+                            mixSeed = activeMixSeed,
                             dexPayloads = sortedOriginalDex.map { it.second },
                             onDexProgress = { done, total ->
                                 val pct = 72 + ((done * 12) / total.coerceAtLeast(1))
@@ -683,24 +776,24 @@ class ApkProtectionProcessor(
                             }
                         }
 
-                        if (writeZipBytes(countingOut, zipOut, written, "classes.dex", coreDexBytes)) {
+                        if (writeZipBytes(countingOut, zipOut, written, "classes.dex", workingCoreDex)) {
                             if (config.antiTampering) {
-                                integrityLines += "${sha256Hex(coreDexBytes)}|classes.dex"
+                                integrityLines += "${sha256Hex(workingCoreDex)}|classes.dex"
                             }
                             if (config.dexIntegrityProtection) {
-                                dexIntegrityLines += buildDexIntegrityLine("classes.dex", coreDexBytes)
+                                dexIntegrityLines += buildDexIntegrityLine("classes.dex", workingCoreDex)
                             }
                         }
 
-                        if (effectiveInjectGuard && guardDexBytes != null) {
+                        if (workingGuardDex != null) {
                             val guardDexName = "classes2.dex"
                             injectedGuardDexName = guardDexName
-                            if (writeZipBytes(countingOut, zipOut, written, guardDexName, guardDexBytes)) {
+                            if (writeZipBytes(countingOut, zipOut, written, guardDexName, workingGuardDex)) {
                                 if (config.antiTampering) {
-                                    integrityLines += "${sha256Hex(guardDexBytes)}|$guardDexName"
+                                    integrityLines += "${sha256Hex(workingGuardDex)}|$guardDexName"
                                 }
                                 if (config.dexIntegrityProtection) {
-                                    dexIntegrityLines += buildDexIntegrityLine(guardDexName, guardDexBytes)
+                                    dexIntegrityLines += buildDexIntegrityLine(guardDexName, workingGuardDex)
                                 }
                             }
                         }
@@ -718,16 +811,16 @@ class ApkProtectionProcessor(
                                 }
                             }
                         }
-                        if (effectiveInjectGuard && guardDexBytes != null) {
+                        if (workingGuardDex != null) {
                             val nextIdx = (maxDexIndex + 1).coerceAtLeast(2)
                             val guardDexName = "classes$nextIdx.dex"
                             injectedGuardDexName = guardDexName
-                            if (writeZipBytes(countingOut, zipOut, written, guardDexName, guardDexBytes)) {
+                            if (writeZipBytes(countingOut, zipOut, written, guardDexName, workingGuardDex)) {
                                 if (config.antiTampering) {
-                                    integrityLines += "${sha256Hex(guardDexBytes)}|$guardDexName"
+                                    integrityLines += "${sha256Hex(workingGuardDex)}|$guardDexName"
                                 }
                                 if (config.dexIntegrityProtection) {
-                                    dexIntegrityLines += buildDexIntegrityLine(guardDexName, guardDexBytes)
+                                    dexIntegrityLines += buildDexIntegrityLine(guardDexName, workingGuardDex)
                                 }
                             }
                         }
@@ -736,15 +829,22 @@ class ApkProtectionProcessor(
                     if (effectiveInjectGuard) {
                         onStageProgress?.invoke(85, "Sealing encrypted Runtime Guard policy...")
                         val encryptedPolicyBytes = buildEncryptedGuardPolicy(
-                            rng = SecureRandom(),
+                            rng = rng,
                             packageName = effectivePackageName,
                             analysis = analysis,
                             config = config,
+                            guardSeed = activeGuardSeed,
+                            mixSeed = activeMixSeed,
                             integrityEntries = integrityLines,
                             dexIntegrityEntries = dexIntegrityLines,
                         )
                         writeZipBytes(countingOut, zipOut, written, guardAssetName, encryptedPolicyBytes, keepStored = true)
                     }
+
+                    activeCoreSeed.fill(0)
+                    activeGuardSeed.fill(0)
+                    activeResSeed.fill(0)
+                    activeMixSeed.fill(0)
 
                     onStageProgress?.invoke(91, "Finalizing aligned APK archive...")
                     zipOut.flush()
@@ -818,7 +918,6 @@ class ApkProtectionProcessor(
         }
 
         private fun isEncryptableAsset(name: String, entry: ZipEntry): Boolean {
-            if (entry.method == ZipEntry.STORED) return false
             if (!name.startsWith("assets/")) return false
             return !isProtectedSystemOrEngineAsset(name.lowercase())
         }
@@ -831,9 +930,19 @@ class ApkProtectionProcessor(
         private fun isBuildMetadataLeakEntry(lower: String): Boolean {
             if (lower == "debugprobeskt.bin" ||
                 lower == "kotlin-tooling-metadata.json" ||
+                lower == "version-control-info.textproto" ||
+                lower == "stamp-cert-sha256" ||
+                lower == "build-data.properties" ||
+                lower == "meta-inf/version-control-info.textproto" ||
                 lower.startsWith("meta-inf/com/google/firebase") ||
-                lower.startsWith("meta-inf/com.google.firebase")
+                lower.startsWith("meta-inf/com.google.firebase") ||
+                lower.startsWith("meta-inf/com/android/build") ||
+                lower.startsWith("meta-inf/proguard/") ||
+                lower.startsWith("meta-inf/maven/")
             ) {
+                return true
+            }
+            if (lower.startsWith("meta-inf/") && (lower.endsWith(".version") || lower.endsWith(".properties"))) {
                 return true
             }
             if (lower.indexOf('/') < 0 && lower.endsWith(".properties")) {
@@ -841,9 +950,21 @@ class ApkProtectionProcessor(
                     lower.startsWith("play-services") ||
                     lower.startsWith("transport-") ||
                     lower.startsWith("protolite-") ||
+                    lower.startsWith("gms-") ||
+                    lower.startsWith("google-") ||
+                    lower.startsWith("ads-") ||
+                    lower.startsWith("user-messaging-platform") ||
+                    lower.startsWith("app-distribution") ||
                     lower == "crashlytics.properties" ||
                     lower == "fabric.properties" ||
-                    lower == "secrets.properties"
+                    lower == "secrets.properties" ||
+                    lower == "billing.properties" ||
+                    lower == "core.properties" ||
+                    lower == "client_analytics.properties" ||
+                    lower == "messaging_event.properties" ||
+                    lower == "builddef.properties" ||
+                    lower == "git.properties" ||
+                    lower == "build.properties"
             }
             return false
         }
@@ -854,11 +975,53 @@ class ApkProtectionProcessor(
                 lower == "firebase_options.json" ||
                 lower == "secrets.json" ||
                 lower == "config.json" ||
-                lower == "app_config.json"
+                lower == "app_config.json" ||
+                lower == "env.json" ||
+                lower == "api_config.json" ||
+                lower == "endpoints.json" ||
+                lower == "amplifyconfiguration.json" ||
+                lower == "awsconfiguration.json" ||
+                lower == ".env" ||
+                lower.startsWith(".env.") ||
+                lower == "assets/flutter_assets/.env" ||
+                lower.startsWith("assets/flutter_assets/.env.") ||
+                lower == "assets/flutter_assets/google-services.json" ||
+                lower == "assets/flutter_assets/firebase.json" ||
+                lower == "assets/flutter_assets/firebase_options.json" ||
+                lower == "assets/flutter_assets/secrets.json" ||
+                lower == "assets/flutter_assets/config.json" ||
+                lower == "assets/flutter_assets/app_config.json"
             ) {
                 return true
             }
+            if (lower.startsWith("res/xml/") && lower.endsWith(".xml")) {
+                val fileName = lower.substringAfterLast('/')
+                val isManifestCriticalXml = fileName == "network_security_config.xml" ||
+                    fileName == "backup_rules.xml" ||
+                    fileName == "data_extraction_rules.xml" ||
+                    fileName == "file_paths.xml" ||
+                    fileName == "provider_paths.xml" ||
+                    fileName == "paths.xml" ||
+                    fileName == "shortcuts.xml" ||
+                    fileName == "searchable.xml" ||
+                    fileName == "authenticator.xml" ||
+                    fileName == "syncadapter.xml" ||
+                    fileName == "splits.xml" ||
+                    fileName == "device_admin.xml"
+                if (isManifestCriticalXml) return false
+                return fileName.contains("remote_config") ||
+                    fileName.contains("firebase") ||
+                    fileName.contains("analytics") ||
+                    fileName.contains("tracker") ||
+                    fileName.contains("defaults") ||
+                    fileName.contains("secret") ||
+                    fileName.contains("endpoint") ||
+                    fileName.contains("config") ||
+                    fileName.contains("api")
+            }
             if (lower.startsWith("res/raw/")) {
+                val fileName = lower.substringAfterLast('/')
+                if (fileName.indexOf('.') < 0) return true
                 return lower.endsWith(".json") ||
                     lower.endsWith(".properties") ||
                     lower.endsWith(".txt") ||
@@ -868,32 +1031,117 @@ class ApkProtectionProcessor(
                     lower.endsWith(".ini") ||
                     lower.endsWith(".yaml") ||
                     lower.endsWith(".yml") ||
+                    lower.endsWith(".toml") ||
+                    lower.endsWith(".env") ||
                     lower.endsWith(".pem") ||
-                    lower.endsWith(".key")
+                    lower.endsWith(".key") ||
+                    lower.endsWith(".crt") ||
+                    lower.endsWith(".cer") ||
+                    lower.endsWith(".der") ||
+                    lower.endsWith(".p12") ||
+                    lower.endsWith(".pfx") ||
+                    lower.endsWith(".bks") ||
+                    lower.endsWith(".jks") ||
+                    lower.endsWith(".js") ||
+                    lower.endsWith(".html") ||
+                    lower.endsWith(".htm") ||
+                    lower.endsWith(".sql") ||
+                    lower.endsWith(".sqlite") ||
+                    lower.endsWith(".db") ||
+                    lower.endsWith(".csv") ||
+                    lower.endsWith(".dat") ||
+                    lower.endsWith(".bin")
             }
             return false
         }
 
+        private val SENSITIVE_ASCII_NEEDLES = arrayOf(
+            "firebaseio.com",
+            "firebasedatabase.app",
+            "firebaseapp.com",
+            "firebasestorage.",
+            "firestore.googleapis.com",
+            "identitytoolkit.googleapis.com",
+            "fcm.googleapis.com",
+            "firebaseremoteconfig.googleapis.com",
+            "appspot.com",
+            "cloudfunctions.net",
+            "apps.googleusercontent.com",
+            "aizasy",
+            "google_api_key",
+            "firebase_database_url",
+            "firebaseconfig",
+            "firebaseoptions",
+            "messaging_sender_id",
+            "storage_bucket",
+            "project_id",
+            "api_key",
+            "apikey",
+            "secret_key",
+            "client_secret",
+            "supabase.co",
+            "appwrite.io",
+            "ca-app-pub-",
+            "https://",
+            "http://",
+            "wss://",
+            "-----begin ",
+        )
+
         private fun containsSensitiveSecretBytes(bytes: ByteArray): Boolean {
-            if (bytes.isEmpty() || bytes.size > 512 * 1024) return false
-            val text = String(bytes, Charsets.UTF_8).lowercase()
-            return text.contains("firebaseio.com") ||
-                text.contains("firebasedatabase.app") ||
-                text.contains("firebaseapp.com") ||
-                text.contains("firebasestorage.") ||
-                text.contains("appspot.com") ||
-                text.contains("apps.googleusercontent.com") ||
-                text.contains("aizasy") ||
-                text.contains("google_api_key") ||
-                text.contains("firebase_database_url") ||
-                text.contains("project_id") ||
-                text.contains("api_key") ||
-                text.contains("secret_key")
+            if (bytes.isEmpty() || bytes.size > 64 * 1024 * 1024) return false
+            val chunkSize = 256 * 1024
+            val overlap = 64
+            var start = 0
+            while (start < bytes.size) {
+                val end = minOf(bytes.size, start + chunkSize)
+                val text = String(bytes, start, end - start, Charsets.ISO_8859_1).lowercase()
+                for (needle in SENSITIVE_ASCII_NEEDLES) {
+                    if (text.contains(needle)) {
+                        return true
+                    }
+                }
+                if (end >= bytes.size) break
+                start = end - overlap
+            }
+            return false
         }
+
+        fun findPolymorphicSlotOffset(dexBytes: ByteArray, sentinel: ByteArray): Int {
+            if (!DexPatcher.isValidDex(dexBytes) || sentinel.size != 32) return -1
+            val header = byteArrayOf(0x00, 0x03, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00)
+            val limit = dexBytes.size - 40
+            var i = 0x70
+            while (i <= limit) {
+                var match = true
+                for (h in 0 until 8) {
+                    if (dexBytes[i + h] != header[h]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) {
+                    for (k in 0 until 32) {
+                        if (dexBytes[i + 8 + k] != sentinel[k]) {
+                            match = false
+                            break
+                        }
+                    }
+                }
+                if (match) return i + 8
+                i += 2
+            }
+            return -1
+        }
+
+        private fun hasPolymorphicSlot(dexBytes: ByteArray, sentinel: ByteArray): Boolean =
+            findPolymorphicSlotOffset(dexBytes, sentinel) >= 0
 
         private fun buildEncryptedResourceVault(
             rng: SecureRandom,
             packageName: String,
+            resSeed: ByteArray,
+            mixSeed: ByteArray,
             assetEntries: List<VaultAssetEntry>,
         ): ByteArray {
             val zipOutBytes = ByteArrayOutputStream()
@@ -922,10 +1170,23 @@ class ApkProtectionProcessor(
             val plainZip = zipOutBytes.toByteArray()
             val salt = ByteArray(16).also { rng.nextBytes(it) }
             val iv = ByteArray(12).also { rng.nextBytes(it) }
-            val saltHex = toLowerHex(salt)
-            val key = MessageDigest.getInstance("SHA-256").digest(
-                "$packageName:DSPRO_RES_V1:$saltHex".toByteArray(Charsets.UTF_8),
-            )
+            val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
+
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update(mixSeed)
+            md.update(":RM:".toByteArray(Charsets.UTF_8))
+            md.update(pkgBytes)
+            val headerMask = md.digest()
+
+            md.reset()
+            md.update(resSeed)
+            md.update(pkgBytes)
+            md.update(mixSeed)
+            md.update(salt)
+            md.update(":DSPRO_RES_V6:".toByteArray(Charsets.UTF_8))
+            val key = md.digest()
+
+            DexPatcher.polyStreamXor(plainZip, key, mixSeed, iv, 0x31)
             val cipherText = Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
             }.doFinal(plainZip)
@@ -933,9 +1194,10 @@ class ApkProtectionProcessor(
             plainZip.fill(0)
 
             return ByteArray(salt.size + iv.size + cipherText.size).also { out ->
-                System.arraycopy(salt, 0, out, 0, salt.size)
-                System.arraycopy(iv, 0, out, salt.size, iv.size)
-                System.arraycopy(cipherText, 0, out, salt.size + iv.size, cipherText.size)
+                for (i in 0 until 16) out[i] = (salt[i].toInt() xor headerMask[i].toInt()).toByte()
+                for (i in 0 until 12) out[16 + i] = (iv[i].toInt() xor headerMask[16 + i].toInt()).toByte()
+                System.arraycopy(cipherText, 0, out, 28, cipherText.size)
+                headerMask.fill(0)
             }
         }
 
@@ -951,6 +1213,8 @@ class ApkProtectionProcessor(
             antiTamperingEnabled: Boolean = false,
             coreDexSha256: ByteArray,
             guardDexSha256: ByteArray,
+            coreSeed: ByteArray,
+            mixSeed: ByteArray,
             dexPayloads: List<ByteArray>,
             onDexProgress: ((Int, Int) -> Unit)? = null,
         ): Pair<ByteArray, Int> {
@@ -960,11 +1224,20 @@ class ApkProtectionProcessor(
             val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
 
             val sha256 = MessageDigest.getInstance("SHA-256")
+            sha256.update(mixSeed)
+            sha256.update(":CM:".toByteArray(Charsets.UTF_8))
             sha256.update(pkgBytes)
-            sha256.update(":V5M:".toByteArray(Charsets.UTF_8))
+            sha256.update(coreDexSha256, 0, 16)
+            val headerMask = sha256.digest()
+
+            sha256.reset()
+            sha256.update(coreSeed)
+            sha256.update(pkgBytes)
+            sha256.update(mixSeed)
             sha256.update(salt)
             sha256.update(coreDexSha256)
             sha256.update(guardDexSha256)
+            sha256.update(":V6M:".toByteArray(Charsets.UTF_8))
             val bindingMask = sha256.digest()
             val maskedPepper = ByteArray(32) { i ->
                 (pepper[i].toInt() xor bindingMask[i].toInt()).toByte()
@@ -973,16 +1246,20 @@ class ApkProtectionProcessor(
 
             sha256.reset()
             sha256.update(pepper)
+            sha256.update(coreSeed)
+            sha256.update(mixSeed)
             sha256.update(salt)
             sha256.update(coreDexSha256)
             sha256.update(guardDexSha256)
             sha256.update(pkgBytes)
             var metaKey = sha256.digest()
-            for (round in 0 until 1024) {
+            for (round in 0 until 4096) {
                 sha256.reset()
                 sha256.update(metaKey)
                 sha256.update(pepper)
+                sha256.update(mixSeed)
                 sha256.update((round and 0xFF).toByte())
+                sha256.update(((round ushr 8) and 0xFF).toByte())
                 metaKey.fill(0)
                 metaKey = sha256.digest()
             }
@@ -1014,17 +1291,22 @@ class ApkProtectionProcessor(
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             val metaIv = ByteArray(12).also { rng.nextBytes(it) }
+            DexPatcher.polyStreamXor(metaPlain, metaKey, mixSeed, metaIv, 0x63)
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(metaKey, "AES"), GCMParameterSpec(128, metaIv))
             val metaCipher = cipher.doFinal(metaPlain)
             metaPlain.fill(0)
             metaKey.fill(0)
 
+            val maskedSalt = ByteArray(16) { k -> (salt[k].toInt() xor headerMask[k].toInt()).toByte() }
+            val maskedMetaIv = ByteArray(12) { k -> (metaIv[k].toInt() xor headerMask[16 + k].toInt()).toByte() }
+            headerMask.fill(0)
+
             var totalEncryptedStrings = 0
             val out = ByteArrayOutputStream()
             DataOutputStream(out).use { dos ->
-                dos.write(salt)
+                dos.write(maskedSalt)
                 dos.write(maskedPepper)
-                dos.write(metaIv)
+                dos.write(maskedMetaIv)
                 dos.writeInt(metaCipher.size)
                 dos.write(metaCipher)
 
@@ -1035,7 +1317,9 @@ class ApkProtectionProcessor(
 
                     sha256.reset()
                     sha256.update(aesKey)
+                    sha256.update(coreSeed)
                     sha256.update(":DEX:$idx:$ivHex".toByteArray(Charsets.UTF_8))
+                    sha256.update(mixSeed)
                     sha256.update(coreDexSha256)
                     val entryKey = sha256.digest()
 
@@ -1044,6 +1328,7 @@ class ApkProtectionProcessor(
                     if (encryptStrings) {
                         sha256.reset()
                         sha256.update(entryKey)
+                        sha256.update(mixSeed)
                         sha256.update(":STR:$idx".toByteArray(Charsets.UTF_8))
                         val strKey = sha256.digest()
                         val strRes = DexPatcher.encryptLiteralStrings(rawDexBytes, strKey)
@@ -1063,12 +1348,22 @@ class ApkProtectionProcessor(
                     if (payloadForCompression !== rawDexBytes) {
                         payloadForCompression.fill(0)
                     }
+                    DexPatcher.polyStreamXor(compressedDex, entryKey, mixSeed, iv, (0x74 + idx) and 0xFF)
                     cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(entryKey, "AES"), GCMParameterSpec(128, iv))
                     val cipherText = cipher.doFinal(compressedDex)
                     compressedDex.fill(0)
                     entryKey.fill(0)
 
-                    dos.write(iv)
+                    sha256.reset()
+                    sha256.update(aesKey)
+                    sha256.update(mixSeed)
+                    sha256.update((idx and 0xFF).toByte())
+                    sha256.update(((idx ushr 8) and 0xFF).toByte())
+                    val ivMask = sha256.digest()
+                    val maskedIv = ByteArray(12) { k -> (iv[k].toInt() xor ivMask[k].toInt()).toByte() }
+                    ivMask.fill(0)
+
+                    dos.write(maskedIv)
                     dos.writeInt(patchCipher.size)
                     if (patchCipher.isNotEmpty()) {
                         dos.write(patchCipher)
@@ -1106,6 +1401,8 @@ class ApkProtectionProcessor(
             packageName: String,
             analysis: ApkAnalysisResult,
             config: ProtectionConfig,
+            guardSeed: ByteArray,
+            mixSeed: ByteArray,
             integrityEntries: List<String>,
             dexIntegrityEntries: List<String>,
         ): ByteArray {
@@ -1131,18 +1428,34 @@ class ApkProtectionProcessor(
 
             val salt = ByteArray(16).also { rng.nextBytes(it) }
             val iv = ByteArray(12).also { rng.nextBytes(it) }
-            val saltHex = toLowerHex(salt)
-            val key = MessageDigest.getInstance("SHA-256").digest(
-                "$packageName:DSPRO_GCFG_KEY:$saltHex".toByteArray(Charsets.UTF_8),
-            )
+            val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
+
+            val md = MessageDigest.getInstance("SHA-256")
+            md.update(mixSeed)
+            md.update(":GM:".toByteArray(Charsets.UTF_8))
+            md.update(pkgBytes)
+            val headerMask = md.digest()
+
+            md.reset()
+            md.update(guardSeed)
+            md.update(pkgBytes)
+            md.update(mixSeed)
+            md.update(salt)
+            md.update(":DSPRO_GCFG_V6:".toByteArray(Charsets.UTF_8))
+            val key = md.digest()
+
+            DexPatcher.polyStreamXor(plain, key, mixSeed, iv, 0x52)
             val cipherText = Cipher.getInstance("AES/GCM/NoPadding").apply {
                 init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
             }.doFinal(plain)
+            key.fill(0)
+            plain.fill(0)
 
             return ByteArray(salt.size + iv.size + cipherText.size).also { out ->
-                System.arraycopy(salt, 0, out, 0, salt.size)
-                System.arraycopy(iv, 0, out, salt.size, iv.size)
-                System.arraycopy(cipherText, 0, out, salt.size + iv.size, cipherText.size)
+                for (i in 0 until 16) out[i] = (salt[i].toInt() xor headerMask[i].toInt()).toByte()
+                for (i in 0 until 12) out[16 + i] = (iv[i].toInt() xor headerMask[16 + i].toInt()).toByte()
+                System.arraycopy(cipherText, 0, out, 28, cipherText.size)
+                headerMask.fill(0)
             }
         }
 

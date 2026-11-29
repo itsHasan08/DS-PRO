@@ -171,6 +171,7 @@ abstract class BuildGuardDexTask : DefaultTask() {
       commandLine(
         listOf(
           javacBin,
+          "-g:none",
           "-source", "1.8",
           "-target", "1.8",
           "-Xlint:-options",
@@ -209,11 +210,15 @@ abstract class BuildGuardDexTask : DefaultTask() {
     return pattern.replace(source) { match ->
       val literal = match.groupValues[1]
       val rawBytes = literal.toByteArray(Charsets.UTF_8)
-      val seed = ((seedBase + counter * 7919) and 0x7FFF) or 1
+      val seed = ((seedBase xor (counter * 0x45D9F3B)) or 1)
       counter++
+      var s = seed xor 0x5A3C96E1
       val encoded = rawBytes.mapIndexed { i, b ->
-        val mask = (seed + i * 31) and 0xFF
-        val enc = (b.toInt() and 0xFF) xor mask
+        s = s xor (s shl 13)
+        s = s xor (s ushr 17)
+        s = s xor (s shl 5)
+        val rot = ((s ushr 16) + i * 19) and 0xFF
+        val enc = (b.toInt() and 0xFF) xor (s and 0xFF) xor rot
         "(byte)0x%02X".format(enc)
       }.joinToString(",")
       "$helperCall($seed,new byte[]{$encoded})"
