@@ -1,16 +1,8 @@
 package com.example.ui.components
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -74,11 +66,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -420,25 +409,15 @@ private fun DsProToggleSwitch(
     accentColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    val thumbTravelPx = with(LocalDensity.current) { 16.dp.toPx() }
+    val density = LocalDensity.current
+    val thumbTravelPx = remember(density) { with(density) { 16.dp.toPx() } }
     val thumbProgress by animateFloatAsState(
         targetValue = if (checked) 1f else 0f,
-        animationSpec = spring(
-            dampingRatio = 0.78f,
-            stiffness = 460f,
-        ),
+        animationSpec = tween(durationMillis = 140),
         label = "dspro_switch_thumb",
     )
-    val trackColor by animateColorAsState(
-        targetValue = if (checked) accentColor else BorderSubtle,
-        animationSpec = tween(durationMillis = 200),
-        label = "dspro_switch_track",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (checked) accentColor else SlateMuted.copy(alpha = 0.35f),
-        animationSpec = tween(durationMillis = 200),
-        label = "dspro_switch_border",
-    )
+    val trackColor = if (checked) accentColor else BorderSubtle
+    val borderColor = if (checked) accentColor else SlateMuted.copy(alpha = 0.35f)
 
     Box(
         modifier = modifier
@@ -453,14 +432,10 @@ private fun DsProToggleSwitch(
             modifier = Modifier
                 .size(16.dp)
                 .graphicsLayer {
-                    val p = thumbProgress.coerceIn(0f, 1.08f)
-                    translationX = p * thumbTravelPx
-                    val mid = (1f - kotlin.math.abs(p - 0.5f) * 2f).coerceAtLeast(0f)
-                    scaleX = 1f + (mid * 0.14f)
+                    translationX = thumbProgress.coerceIn(0f, 1f) * thumbTravelPx
                 }
                 .clip(CircleShape)
-                .background(PureWhite)
-                .border(0.75.dp, Color.Black.copy(alpha = 0.08f), CircleShape),
+                .background(PureWhite),
         )
     }
 }
@@ -487,27 +462,10 @@ fun ProtectionPipelineCard(
         isComplete -> SuccessEmerald
         else -> ProBlue
     }
-    val secondaryAccent = when {
-        hasFailure -> ErrorRed
-        isComplete -> SuccessEmerald
-        else -> ProBlueDark
-    }
     val bannerBg = when {
         hasFailure -> ErrorTint
         isComplete -> SuccessTint
         else -> ProBlueTint
-    }
-
-    var elapsedMs by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(isProcessing) {
-        if (isProcessing) {
-            val started = System.currentTimeMillis()
-            elapsedMs = 0L
-            while (true) {
-                delay(250L)
-                elapsedMs = System.currentTimeMillis() - started
-            }
-        }
     }
 
     val phaseIndex = when {
@@ -531,7 +489,7 @@ fun ProtectionPipelineCard(
         shadowElevation = 2.dp,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Top Live Orbital Shield Header
+            // Top Pipeline Header
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -549,34 +507,26 @@ fun ProtectionPipelineCard(
                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            OrbitalShieldBadge(
+                            PipelineStatusBadge(
                                 isProcessing = isProcessing,
                                 hasFailure = hasFailure,
                                 isComplete = isComplete,
                                 accentColor = accentColor,
                             )
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Text(
-                                        text = when {
-                                            hasFailure -> "Protection Failed"
-                                            isComplete -> "DS PRO Protection Applied"
-                                            else -> "Encrypting APK"
-                                        },
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = CharcoalText,
-                                    )
-                                    if (isProcessing) {
-                                        LivePulseDot()
-                                    }
-                                }
+                                Text(
+                                    text = when {
+                                        hasFailure -> "Protection Failed"
+                                        isComplete -> "DS PRO Protection Applied"
+                                        else -> "Encrypting APK"
+                                    },
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = CharcoalText,
+                                )
                                 Text(
                                     text = when {
                                         hasFailure -> activeStageDetail ?: "Review failed stage below"
-                                        isComplete -> "${steps.size} stages verified • ${formatDuration(elapsedMs)}"
+                                        isComplete -> "${steps.size} stages verified"
                                         else -> activeStageDetail ?: "Initializing protection engine..."
                                     },
                                     style = MaterialTheme.typography.labelSmall,
@@ -595,21 +545,13 @@ fun ProtectionPipelineCard(
                                 containerColor = PureWhite,
                                 contentColor = accentColor,
                             )
-                            if (elapsedMs > 0L) {
-                                Text(
-                                    text = formatDuration(elapsedMs),
-                                    style = MonoCodeStyle,
-                                    color = SlateMuted,
-                                )
-                            }
+                            ElapsedDurationText(isProcessing = isProcessing)
                         }
                     }
 
-                    ShimmerProgressBar(
+                    SimplePipelineProgressBar(
                         progress = progress,
-                        isProcessing = isProcessing,
                         accentColor = accentColor,
-                        secondaryAccent = secondaryAccent,
                     )
 
                     // Compact 5-Stage Pipeline Stepper
@@ -798,210 +740,95 @@ fun ProtectionPipelineCard(
 }
 
 @Composable
-private fun OrbitalShieldBadge(
+private fun ElapsedDurationText(isProcessing: Boolean) {
+    var elapsedMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(isProcessing) {
+        if (isProcessing) {
+            val started = System.currentTimeMillis()
+            elapsedMs = 0L
+            while (true) {
+                delay(1000L)
+                elapsedMs = System.currentTimeMillis() - started
+            }
+        }
+    }
+    if (elapsedMs > 0L) {
+        Text(
+            text = formatDuration(elapsedMs),
+            style = MonoCodeStyle,
+            color = SlateMuted,
+        )
+    }
+}
+
+@Composable
+private fun PipelineStatusBadge(
     isProcessing: Boolean,
     hasFailure: Boolean,
     isComplete: Boolean,
     accentColor: Color,
 ) {
     Box(
-        modifier = Modifier.size(46.dp),
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(PureWhite),
         contentAlignment = Alignment.Center,
     ) {
         if (isProcessing) {
-            val infiniteTransition = rememberInfiniteTransition(label = "orbital_badge")
-            val orbitAngle = infiniteTransition.animateFloat(
-                initialValue = 0f,
-                targetValue = 360f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 1200, easing = LinearEasing),
-                ),
-                label = "orbit_angle",
+            CircularProgressIndicator(
+                modifier = Modifier.size(20.dp),
+                strokeWidth = 2.2.dp,
+                color = accentColor,
             )
-            val radarWave = infiniteTransition.animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 1400, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart,
-                ),
-                label = "radar_wave",
-            )
-            val pulseScale = infiniteTransition.animateFloat(
-                initialValue = 0.94f,
-                targetValue = 1.07f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 750),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-                label = "pulse_scale",
-            )
-
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val maxR = size.minDimension / 2f
-                val wave = radarWave.value
-                val angle = orbitAngle.value
-                val r1 = (maxR * 0.56f) + (maxR * 0.44f * wave)
-                drawCircle(
-                    color = accentColor.copy(alpha = (1f - wave) * 0.42f),
-                    radius = r1,
-                    style = Stroke(width = 2.dp.toPx()),
-                )
-                drawArc(
-                    color = TealAccent,
-                    startAngle = angle,
-                    sweepAngle = 115f,
-                    useCenter = false,
-                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round),
-                )
-                drawArc(
-                    color = ProBlue,
-                    startAngle = angle + 180f,
-                    sweepAngle = 80f,
-                    useCenter = false,
-                    style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round),
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .graphicsLayer {
-                        val s = pulseScale.value
-                        scaleX = s
-                        scaleY = s
-                    }
-                    .clip(CircleShape)
-                    .background(PureWhite),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Lock,
-                    contentDescription = null,
-                    tint = accentColor,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
         } else {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .background(PureWhite),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = when {
-                        hasFailure -> Icons.Filled.Error
-                        isComplete -> Icons.Filled.VerifiedUser
-                        else -> Icons.Filled.Lock
-                    },
-                    contentDescription = null,
-                    tint = accentColor,
-                    modifier = Modifier.size(19.dp),
-                )
-            }
+            Icon(
+                imageVector = when {
+                    hasFailure -> Icons.Filled.Error
+                    isComplete -> Icons.Filled.VerifiedUser
+                    else -> Icons.Filled.Lock
+                },
+                contentDescription = null,
+                tint = accentColor,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }
 
 @Composable
-private fun LivePulseDot() {
-    val infiniteTransition = rememberInfiniteTransition(label = "live_dot")
-    val dotAlpha = infiniteTransition.animateFloat(
-        initialValue = 0.4f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "dot_alpha",
-    )
-    Box(
-        modifier = Modifier
-            .size(7.dp)
-            .graphicsLayer { alpha = dotAlpha.value }
-            .clip(CircleShape)
-            .background(TealAccent),
-    )
-}
-
-@Composable
-private fun ShimmerProgressBar(
+private fun SimplePipelineProgressBar(
     progress: Int,
-    isProcessing: Boolean,
     accentColor: Color,
-    secondaryAccent: Color,
 ) {
     val animatedProgress by animateFloatAsState(
         targetValue = (progress.coerceIn(0, 100)) / 100f,
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = tween(durationMillis = 160),
         label = "pipeline_progress",
     )
-    val shimmerOffset = if (isProcessing) {
-        rememberInfiniteTransition(label = "bar_shimmer").animateFloat(
-            initialValue = -0.35f,
-            targetValue = 1.35f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1100, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "progress_shimmer",
-        )
-    } else {
-        null
-    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(10.dp)
+            .height(8.dp)
             .clip(RoundedCornerShape(50))
             .background(PureWhite.copy(alpha = 0.88f)),
     ) {
         val fillFraction = animatedProgress.coerceIn(0f, 1f)
         if (fillFraction > 0f) {
-            Canvas(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth(fillFraction)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(50)),
-            ) {
-                val brush = if (shimmerOffset != null) {
-                    val shift = shimmerOffset.value * size.width
-                    Brush.linearGradient(
-                        colors = listOf(
-                            ProBlue,
-                            TealAccent,
-                            PureWhite.copy(alpha = 0.85f),
-                            TealAccent,
-                            ProBlueDark,
-                        ),
-                        start = Offset(shift - 180f, 0f),
-                        end = Offset(shift + 180f, 0f),
-                    )
-                } else {
-                    Brush.horizontalGradient(
-                        colors = listOf(accentColor, secondaryAccent),
-                    )
-                }
-                drawRect(brush = brush)
-            }
+                    .clip(RoundedCornerShape(50))
+                    .background(accentColor),
+            )
         }
     }
 }
 
 @Composable
 private fun LiveActiveTimelineRow(detail: String) {
-    val liveTransition = rememberInfiniteTransition(label = "live_row")
-    val haloAlpha = liveTransition.animateFloat(
-        initialValue = 0.28f,
-        targetValue = 0.9f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 700),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "halo_alpha",
-    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1014,13 +841,6 @@ private fun LiveActiveTimelineRow(detail: String) {
                 .padding(top = 2.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .graphicsLayer { alpha = haloAlpha.value }
-                    .clip(CircleShape)
-                    .background(ProBlueTint),
-            )
             CircularProgressIndicator(
                 modifier = Modifier.size(16.dp),
                 strokeWidth = 2.dp,
@@ -1053,7 +873,6 @@ private fun LiveActiveTimelineRow(detail: String) {
                         text = "LIVE",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = TealAccent,
-                        modifier = Modifier.graphicsLayer { alpha = haloAlpha.value },
                     )
                 }
             }
@@ -1067,8 +886,8 @@ private fun LiveActiveTimelineRow(detail: String) {
 }
 
 private fun formatDuration(ms: Long): String {
-    val secs = ms / 1000.0
-    return String.format(Locale.US, "%.1fs", secs)
+    val secs = ms / 1000L
+    return String.format(Locale.US, "%ds", secs)
 }
 
 @Composable

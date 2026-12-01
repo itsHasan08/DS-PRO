@@ -149,6 +149,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
     public Activity instantiateActivity(ClassLoader cl, String className, Intent intent)
         throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         DsProCoreLoader.assertGuardActiveIfRequired();
+        DsProCoreLoader.ensureRuntimeBound(null);
         ClassLoader loader = activeLoader(cl);
         AppComponentFactory delegate = delegateFactory();
         if (delegate != null) {
@@ -161,6 +162,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
     public BroadcastReceiver instantiateReceiver(ClassLoader cl, String className, Intent intent)
         throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         DsProCoreLoader.assertGuardActiveIfRequired();
+        DsProCoreLoader.ensureRuntimeBound(null);
         ClassLoader loader = activeLoader(cl);
         AppComponentFactory delegate = delegateFactory();
         if (delegate != null) {
@@ -173,6 +175,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
     public Service instantiateService(ClassLoader cl, String className, Intent intent)
         throws InstantiationException, IllegalAccessException, ClassNotFoundException {
         DsProCoreLoader.assertGuardActiveIfRequired();
+        DsProCoreLoader.ensureRuntimeBound(null);
         ClassLoader loader = activeLoader(cl);
         AppComponentFactory delegate = delegateFactory();
         if (delegate != null) {
@@ -187,6 +190,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
         if ("com.dspro.guard.DsProGuardProvider".equals(className)) {
             DsProCoreLoader.markGuardProviderInstantiated();
         }
+        DsProCoreLoader.ensureRuntimeBound(null);
         ClassLoader loader = activeLoader(cl);
         AppComponentFactory delegate = delegateFactory();
         if (delegate != null) {

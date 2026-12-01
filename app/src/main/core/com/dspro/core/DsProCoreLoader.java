@@ -1,5 +1,7 @@
 package com.dspro.core;
 
+import android.app.Activity;
+import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -18,6 +20,7 @@ import android.net.NetworkCapabilities;
 import android.net.ProxyInfo;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Debug;
 import android.os.Handler;
 import android.os.Looper;
@@ -218,6 +221,7 @@ final class DsProCoreLoader {
     private static volatile boolean guardProviderInstantiated = false;
     private static volatile boolean guardBindingVerified = false;
     private static volatile boolean coreWatchdogStarted = false;
+    private static volatile boolean activityLifecycleRegistered = false;
     private static volatile boolean cachedSystemMitmFound = false;
     private static volatile long cachedSystemMitmCheckedAt = 0L;
 
@@ -458,6 +462,77 @@ final class DsProCoreLoader {
         }
     }
 
+    static synchronized void ensureRuntimeBound(Context preferredCtx) {
+        if (!initialized || Process.isIsolated()) {
+            return;
+        }
+        Context resolvedApp = tryResolveCurrentApplication();
+        Application app = (resolvedApp instanceof Application)
+            ? (Application) resolvedApp
+            : (preferredCtx instanceof Application ? (Application) preferredCtx : null);
+        Context ctx = preferredCtx != null ? preferredCtx : app;
+        if (ctx == null) {
+            return;
+        }
+        verifyGuardBindingIfRequired(ctx, cachedMetadata);
+        mountEncryptedResources(ctx);
+        if (app != null) {
+            attachResourcesIfMounted(app);
+            try {
+                Context baseCtx = app.getBaseContext();
+                if (baseCtx != null) {
+                    attachResourcesIfMounted(baseCtx);
+                }
+            } catch (Throwable ignored) {
+            }
+            if (!activityLifecycleRegistered) {
+                activityLifecycleRegistered = true;
+                app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                    @Override
+                    public void onActivityPreCreated(Activity activity, Bundle savedInstanceState) {
+                        attachResourcesIfMounted(activity);
+                    }
+
+                    @Override
+                    public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
+                        attachResourcesIfMounted(activity);
+                        try {
+                            Context base = activity.getBaseContext();
+                            if (base != null) {
+                                attachResourcesIfMounted(base);
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                    }
+
+                    @Override
+                    public void onActivityStarted(Activity activity) {
+                    }
+
+                    @Override
+                    public void onActivityResumed(Activity activity) {
+                    }
+
+                    @Override
+                    public void onActivityPaused(Activity activity) {
+                    }
+
+                    @Override
+                    public void onActivityStopped(Activity activity) {
+                    }
+
+                    @Override
+                    public void onActivitySaveInstanceState(Activity activity, Bundle outState) {
+                    }
+
+                    @Override
+                    public void onActivityDestroyed(Activity activity) {
+                    }
+                });
+            }
+        }
+    }
+
     private static boolean tryAttachLegacyApkAssetsFirst(AssetManager am, String vaultPath) {
         if (Build.VERSION.SDK_INT < 28 || Build.VERSION.SDK_INT >= 30 || am == null || vaultPath == null) {
             return false;
@@ -518,35 +593,34 @@ final class DsProCoreLoader {
             public void run() {
                 int cycle = 0;
                 while (true) {
-                    if (cycle > 0) {
-                        try {
-                            long sleepMs;
-                            if (antiTamperingEnabled) {
-                                sleepMs = (cycle < 5) ? 350L : 750L;
-                            } else if (strictAntiDump) {
-                                sleepMs = (cycle < 10) ? 350L : 1000L;
-                            } else {
-                                sleepMs = (cycle < 5) ? 800L : 5000L;
-                            }
-                            Thread.sleep(sleepMs);
-                        } catch (InterruptedException ignored) {
-                            return;
+                    try {
+                        long sleepMs;
+                        if (cycle == 0) {
+                            sleepMs = 80L;
+                        } else if (antiTamperingEnabled || strictAntiDump) {
+                            sleepMs = (cycle < 3) ? 800L : 2200L;
+                        } else {
+                            sleepMs = (cycle < 3) ? 1500L : 5000L;
                         }
+                        Thread.sleep(sleepMs);
+                    } catch (InterruptedException ignored) {
+                        return;
                     }
                     try {
-                        if (antiTamperingEnabled) {
+                        boolean guardMonActive = isGuardWatchdogActive();
+                        if (antiTamperingEnabled && !guardMonActive) {
                             Context appCtx = tryResolveCurrentApplication();
-                            boolean deepCap = (cycle < 3) || (cycle % 10 == 0);
-                            String capThreat = detectPreDecryptCaptureThreat(appCtx, deepCap, true);
+                            boolean deepCap = (cycle == 0) || (cycle % 10 == 0);
+                            String capThreat = detectPreDecryptCaptureThreat(appCtx, deepCap, cycle > 0);
                             if (capThreat != null) {
                                 fatalTerminate(mainHandler, capThreat);
                                 return;
                             }
                         }
                         boolean deepScan = (strictAntiDump || antiTamperingEnabled)
-                            ? ((cycle < 3) || (cycle % 8 == 0))
+                            ? ((cycle == 0) || (cycle % 8 == 0))
                             : (cycle % 16 == 0);
-                        String threat = detectRuntimeThreat(apkPath, dataDir, packageName, strictAntiDump, deepScan, false, true);
+                        String threat = detectRuntimeThreat(apkPath, dataDir, packageName, strictAntiDump, deepScan, false, cycle > 0 && !guardMonActive);
                         if (threat != null) {
                             fatalTerminate(mainHandler, threat);
                             return;
@@ -563,6 +637,22 @@ final class DsProCoreLoader {
         t.setPriority(Thread.MIN_PRIORITY);
         t.setDaemon(true);
         t.start();
+    }
+
+    private static boolean isGuardWatchdogActive() {
+        CoreMetadata meta = cachedMetadata;
+        if (meta == null || !meta.requireGuard) {
+            return false;
+        }
+        try {
+            ClassLoader cl = activeClassLoader != null ? activeClassLoader : DsProCoreLoader.class.getClassLoader();
+            Class<?> guardCls = Class.forName(GUARD_PROVIDER_NAME, false, cl);
+            Method m = guardCls.getDeclaredMethod("isGuardWatchdogStarted");
+            m.setAccessible(true);
+            return Boolean.TRUE.equals(m.invoke(null));
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void fatalTerminate(Handler mainHandler, final String reason) {
@@ -611,14 +701,11 @@ final class DsProCoreLoader {
         if (strictAntiDump && (Debug.isDebuggerConnected() || Debug.waitingForDebugger())) {
             throw new SecurityException(/*O*/"DS PRO Protection: Memory debugger blocked"/*O*/);
         }
-        if (hasTracerAttached() || hasSuspiciousJavaThreads() || hasSuspiciousProcThreads()
+        if (hasTracerAttached() || hasSuspiciousJavaThreads()
             || hasHookedInstrumentation() || hasHookedPackageManager()) {
             throw new SecurityException(/*O*/"DS PRO Protection: Memory dumper detected"/*O*/);
         }
-        if (hasSuspiciousOpenFds(packageName)) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Memory dumper file descriptor blocked"/*O*/);
-        }
-        if (isRunningInVirtualContainerAndScanMaps(apkPath, dataDir, packageName)) {
+        if (hasVirtualContainerHints(apkPath, dataDir)) {
             throw new SecurityException(/*O*/"DS PRO Protection: Virtual container / dumper sandbox blocked"/*O*/);
         }
         if (strictAntiDump && hasDumperSockets(false)) {
@@ -1749,7 +1836,13 @@ final class DsProCoreLoader {
                             || target.contains(/*O*/"/data/local/tmp/"/*O*/)
                             || target.contains(/*O*/"/dump"/*O*/)
                             || ((target.contains(/*O*/"/data/data/"/*O*/) || target.contains(/*O*/"/data/user/"/*O*/))
-                                && !lowerPkg.isEmpty() && !target.contains(lowerPkg)))) {
+                                && !lowerPkg.isEmpty()
+                                && !target.contains(lowerPkg)
+                                && !target.contains(/*O*/"com.google.android.gms"/*O*/)
+                                && !target.contains(/*O*/"com.android.vending"/*O*/)
+                                && !target.contains(/*O*/"com.google.android.webview"/*O*/)
+                                && !target.contains(/*O*/"com.android.webview"/*O*/)
+                                && !target.contains(/*O*/"com.android.chrome"/*O*/)))) {
                         return true;
                     }
                 }
@@ -1898,7 +1991,7 @@ final class DsProCoreLoader {
     }
 
     private static void enforcePreDecryptAntiCapture(Context context) {
-        String threat = detectPreDecryptCaptureThreat(context, true, false);
+        String threat = detectPreDecryptCaptureThreat(context, false, false);
         if (threat != null) {
             try {
                 Process.killProcess(Process.myPid());
@@ -2001,11 +2094,11 @@ final class DsProCoreLoader {
         if ((activeTunnel || vpnTransport) && hasLocalCaptureProxyPortListening(allowLoopbackProbe)) {
             return /*O*/"DS PRO Protection: VPN packet capture blocked"/*O*/;
         }
-        if (hasUserOrMitmCaCert(deepScan && allowLoopbackProbe)) {
-            return /*O*/"DS PRO Protection: MITM SSL certificate blocked"/*O*/;
-        }
         if (!deepScan) {
             return null;
+        }
+        if (hasUserOrMitmCaCert(allowLoopbackProbe)) {
+            return /*O*/"DS PRO Protection: MITM SSL certificate blocked"/*O*/;
         }
         if (containsInFile(
             /*O*/"/proc/net/unix"/*O*/,

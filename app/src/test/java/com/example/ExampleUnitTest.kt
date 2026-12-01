@@ -14,6 +14,8 @@ import com.example.ui.viewmodel.DsProUiState
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
@@ -1483,7 +1485,6 @@ class ExampleUnitTest {
                 ProtectionConfig(antiDump = true) to "256",
                 ProtectionConfig(dexIntegrityProtection = true) to "512",
                 ProtectionConfig(deviceCertificate = true) to "1024",
-                ProtectionConfig(assistEncrypt = true) to "0",
             )
 
             bitmaskCases.forEachIndexed { idx, (cfg, expectedMask) ->
@@ -1499,6 +1500,21 @@ class ExampleUnitTest {
                     val guardLines = decryptGuardPolicy(zip, "com.guard.bitmask")
                     assertEquals("Mismatch for case #$idx", expectedMask, guardLines[0])
                 }
+            }
+
+            val assistOnlyOut = File(tempDir, "mask_assist_only.apk")
+            ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = assistOnlyOut,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.guard.bitmask"),
+                config = ProtectionConfig(assistEncrypt = true),
+                guardDexBytes = guardDex,
+            )
+            ZipFile(assistOnlyOut).use { zip ->
+                assertNull(zip.getEntry(ApkProtectionProcessor.guardConfigAssetPath("com.guard.bitmask")))
+                assertNotNull(zip.getEntry(ApkProtectionProcessor.resourceVaultAssetPath("com.guard.bitmask")))
+                val decryptedAssets = decryptResourceVault(zip, "com.guard.bitmask")
+                assertArrayEquals(txtAsset, decryptedAssets["assets/secret.txt"])
             }
 
             val guardPlusResApk = File(tempDir, "guard_res.apk")
@@ -2741,6 +2757,108 @@ class ExampleUnitTest {
         assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "mongodb.net"))
         assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "sk_live_"))
         assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "supabase.co"))
+    }
+
+    @Test
+    fun `unnecessary dspro asset files are omitted and benign webview urls stay intact`() {
+        val tempDir = Files.createTempDirectory("dspro_omit_assets").toFile()
+        try {
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.test.minimal", debuggable = true, allowBackup = true)
+            val appDex = buildSyntheticDex(withDebugInfo = false)
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
+
+            val noAssetsApk = File(tempDir, "no_assets.apk")
+            ZipOutputStream(FileOutputStream(noAssetsApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+            }
+
+            // 1. disableDebuggable and assistEncrypt on an APK without assets produce zero assets/ entries
+            listOf(
+                ProtectionConfig(disableDebuggable = true),
+                ProtectionConfig(assistEncrypt = true),
+            ).forEachIndexed { idx, cfg ->
+                val out = File(tempDir, "empty_assets_$idx.apk")
+                ApkProtectionProcessor.transformApkArchive(
+                    inputFile = noAssetsApk,
+                    outputFile = out,
+                    analysis = sampleApk(noAssetsApk.absolutePath).copy(packageName = "com.test.minimal"),
+                    config = cfg,
+                    guardDexBytes = guardDex,
+                )
+                ZipFile(out).use { zip ->
+                    val assetEntries = zip.entries().toList().map { it.name }.filter { it.startsWith("assets/") }
+                    assertTrue("Expected zero assets/ entries for $cfg but found $assetEntries", assetEntries.isEmpty())
+                }
+            }
+
+            // 2. dsProDexEncryption alone emits assets/dspro_core.bin without unnecessary assets/dspro_guard.bin
+            val coreOnlyOut = File(tempDir, "core_only.apk")
+            ApkProtectionProcessor.transformApkArchive(
+                inputFile = noAssetsApk,
+                outputFile = coreOnlyOut,
+                analysis = sampleApk(noAssetsApk.absolutePath).copy(packageName = "com.test.minimal"),
+                config = ProtectionConfig(dsProDexEncryption = true),
+                coreDexBytes = coreDex,
+                guardDexBytes = guardDex,
+            )
+            ZipFile(coreOnlyOut).use { zip ->
+                assertNotNull(zip.getEntry(ApkProtectionProcessor.coreContainerAssetPath("com.test.minimal")))
+                assertNull(zip.getEntry(ApkProtectionProcessor.guardConfigAssetPath("com.test.minimal")))
+                assertNull(zip.getEntry(ApkProtectionProcessor.resourceVaultAssetPath("com.test.minimal")))
+            }
+
+            // 3. Normal HTML/WebView assets containing https:// remain accessible in assets/ when resource/assist encrypt are off
+            val webAssetsApk = File(tempDir, "web_assets.apk")
+            val htmlBytes = "<html><script src=\"https://cdn.example.com/app.js\"></script></html>".toByteArray()
+            ZipOutputStream(FileOutputStream(webAssetsApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/index.html"))
+                zip.write(htmlBytes)
+                zip.closeEntry()
+            }
+            val webProtectedOut = File(tempDir, "web_protected.apk")
+            ApkProtectionProcessor.transformApkArchive(
+                inputFile = webAssetsApk,
+                outputFile = webProtectedOut,
+                analysis = sampleApk(webAssetsApk.absolutePath).copy(packageName = "com.test.minimal"),
+                config = ProtectionConfig(antiTampering = true),
+                guardDexBytes = guardDex,
+            )
+            ZipFile(webProtectedOut).use { zip ->
+                val htmlEntry = zip.getEntry("assets/index.html")
+                assertNotNull(htmlEntry)
+                val readHtml = zip.getInputStream(htmlEntry).use { it.readBytes() }
+                assertArrayEquals(htmlBytes, readHtml)
+            }
+
+            // 4. ArscSecretShield keeps normal https:// UI URLs intact while redacting Firebase/cloud secrets
+            val arsc = buildSyntheticArscWithStrings(
+                packageName = "com.test.minimal",
+                entries = listOf(
+                    "privacy_url" to "https://example.com/privacy",
+                    "font_css" to "https://fonts.googleapis.com/css2?family=Inter",
+                    "firebase_db" to "https://my-prod-app.firebaseio.com",
+                ),
+            )
+            val redactRes = ArscSecretShield.redactSensitiveStrings(arsc)
+            assertEquals(1, redactRes.redactedCount)
+            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "https://example.com/privacy"))
+            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "fonts.googleapis.com"))
+            assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "firebaseio.com"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }
 

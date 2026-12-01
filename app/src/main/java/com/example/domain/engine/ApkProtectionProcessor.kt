@@ -508,6 +508,7 @@ class ApkProtectionProcessor(
                     val totalEntries = zipIn.size().coerceAtLeast(1)
                     var processedEntries = 0
                     var lastReportedPct = 22
+                    var lastReportedMs = System.currentTimeMillis()
 
                     val entries = zipIn.entries()
                     while (entries.hasMoreElements()) {
@@ -517,8 +518,10 @@ class ApkProtectionProcessor(
                         val name = entry.name
 
                         val streamPct = 22 + ((processedEntries * 28) / totalEntries).coerceIn(0, 28)
-                        if (streamPct - lastReportedPct >= 4) {
+                        val nowMs = System.currentTimeMillis()
+                        if (streamPct - lastReportedPct >= 6 && (nowMs - lastReportedMs >= 90L || streamPct >= 50)) {
                             lastReportedPct = streamPct
+                            lastReportedMs = nowMs
                             onStageProgress?.invoke(
                                 streamPct,
                                 when {
@@ -685,7 +688,7 @@ class ApkProtectionProcessor(
                     val rawManifest = manifestBytes ?: rawManifestInitial
 
                     val shouldWriteResourceVault = canMountResourceVault && encryptedResourceAssets.isNotEmpty()
-                    val effectiveInjectGuard = config.requiresRuntimeGuard || (config.requiresAssetVault && encryptedResourceAssets.isNotEmpty())
+                    val effectiveInjectGuard = config.requiresRuntimeGuard || (!config.requiresCoreDexContainer && shouldWriteResourceVault)
                     val shouldEmbedIdentifier = config.activeToggleCount > 0
                     val finalManifest = if (
                         config.disableDebuggable ||
@@ -857,7 +860,7 @@ class ApkProtectionProcessor(
                             packageName = effectivePackageName,
                             originalAppClass = originalAppClass,
                             originalFactoryClass = originalFactoryClass,
-                            requireGuard = effectiveInjectGuard,
+                            requireGuard = config.requiresRuntimeGuard,
                             antiDumpEnabled = config.antiDump,
                             encryptStrings = config.stringEncryption,
                             dexIntegrityEnabled = config.dexIntegrityProtection,
@@ -966,7 +969,7 @@ class ApkProtectionProcessor(
                         }
                     }
 
-                    if (effectiveInjectGuard) {
+                    if (config.requiresRuntimeGuard) {
                         onStageProgress?.invoke(85, "Sealing encrypted Runtime Guard policy...")
                         val encryptedPolicyBytes = buildEncryptedGuardPolicy(
                             rng = rng,
@@ -1328,9 +1331,6 @@ class ApkProtectionProcessor(
             "mongodb://",
             "postgres://",
             "redis://",
-            "https://",
-            "http://",
-            "wss://",
             "-----begin ",
         )
 

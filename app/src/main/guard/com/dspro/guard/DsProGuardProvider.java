@@ -95,9 +95,11 @@ import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509ExtendedTrustManager;
 import javax.net.ssl.X509TrustManager;
 
 /**
@@ -130,11 +132,16 @@ public final class DsProGuardProvider extends ContentProvider {
     private static volatile ProxySelector originalProxySelector = null;
     private static volatile boolean captureNetworkGuardInstalled = false;
     private static volatile boolean captureCallbackRegistered = false;
+    private static volatile long lastAsyncCaptureScanAt = 0L;
     private static volatile String cachedInstalledCaptureTool = null;
     private static volatile long cachedCaptureToolCheckedAt = 0L;
     private static volatile String cachedCaptureThreat = null;
     private static volatile boolean cachedSystemMitmFound = false;
     private static volatile long cachedSystemMitmCheckedAt = 0L;
+
+    static boolean isGuardWatchdogStarted() {
+        return watchdogStarted;
+    }
 
     private static volatile boolean resourcesMounted = false;
     private static volatile Object cachedResourcesLoader = null;
@@ -653,7 +660,7 @@ public final class DsProGuardProvider extends ContentProvider {
                     state = 0x219;
                     break;
                 case 0x219:
-                    if (policy.has(FLAG_ANTI_DUMP) && !coreInitialized && isMemoryDumpDetected(context, true)) {
+                    if (policy.has(FLAG_ANTI_DUMP) && !coreInitialized && isMemoryDumpDetected(context, false)) {
                         crashWithReason(/*O*/"Memory / APK dumper detected"/*O*/);
                     }
                     state = 0x34A;
@@ -684,7 +691,7 @@ public final class DsProGuardProvider extends ContentProvider {
                 case 0x591:
                     if (policy.has(FLAG_ANTI_TAMPERING)) {
                         installCaptureResistantNetworkGuard(context);
-                        String captureFailure = checkNetworkCaptureFailure(context, false, false);
+                        String captureFailure = checkFastNetworkCaptureFailure(context, true, false);
                         if (captureFailure != null) {
                             hardKillOnThreat(captureFailure);
                         } else if (!verifyCriticalApkIntegrity(context, policy.integrityEntries, coreInitialized)) {
@@ -714,26 +721,24 @@ public final class DsProGuardProvider extends ContentProvider {
                 boolean fullIntegrityChecked = false;
                 boolean fullDexChecked = false;
                 while (true) {
-                    if (cycle > 0) {
-                        try {
-                            long sleepMs;
-                            if (policy.has(FLAG_ANTI_TAMPERING)) {
-                                sleepMs = (cycle < 5) ? 350L : 750L;
-                            } else if (policy.has(FLAG_ANTI_DUMP)) {
-                                sleepMs = (cycle < 10) ? 350L : 1000L;
-                            } else {
-                                sleepMs = (cycle < 5) ? 800L : 5000L;
-                            }
-                            Thread.sleep(sleepMs);
-                        } catch (InterruptedException ignored) {
-                            return;
+                    try {
+                        long sleepMs;
+                        if (cycle == 0) {
+                            sleepMs = 100L;
+                        } else if (policy.has(FLAG_ANTI_TAMPERING) || policy.has(FLAG_ANTI_DUMP)) {
+                            sleepMs = (cycle < 3) ? 800L : 2200L;
+                        } else {
+                            sleepMs = (cycle < 3) ? 1500L : 5000L;
                         }
+                        Thread.sleep(sleepMs);
+                    } catch (InterruptedException ignored) {
+                        return;
                     }
                     try {
                         if (policy.has(FLAG_ANTI_TAMPERING)) {
                             ensureCaptureNetworkGuardIntact(appContext);
-                            boolean deepCap = (cycle < 3) || (cycle % 10 == 0);
-                            String captureFailure = checkNetworkCaptureFailure(appContext, deepCap, true);
+                            boolean deepCap = (cycle == 0) || (cycle % 10 == 0);
+                            String captureFailure = checkNetworkCaptureFailure(appContext, deepCap, cycle > 0);
                             if (captureFailure != null) {
                                 cachedCaptureThreat = captureFailure;
                                 hardKillOnThreat(captureFailure);
@@ -745,7 +750,7 @@ public final class DsProGuardProvider extends ContentProvider {
                                     hardKillOnThreat(/*O*/"APK tampering detected"/*O*/);
                                     return;
                                 }
-                            } else if (cycle % 40 == 0 && !verifyCriticalApkIntegrity(appContext, policy.integrityEntries, isCoreInitialized(appContext))) {
+                            } else if (cycle % 20 == 0 && !verifyCriticalApkIntegrity(appContext, policy.integrityEntries, isCoreInitialized(appContext))) {
                                 hardKillOnThreat(/*O*/"APK tampering detected"/*O*/);
                                 return;
                             }
@@ -753,7 +758,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         if (policy.has(FLAG_DEVICE_CERTIFICATE)) {
                             boolean runAttestation = !attestedOnce;
                             attestedOnce = true;
-                            if (runAttestation || (cycle % 24 == 0)) {
+                            if (runAttestation || (cycle % 16 == 0)) {
                                 String certFailure = checkDeviceCertificateFailure(appContext, runAttestation);
                                 if (certFailure != null) {
                                     warnAndScheduleCrash(appContext, /*O*/"Device Certificate Warning"/*O*/, certFailure);
@@ -767,7 +772,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         }
                         boolean coreMonActive = isCoreWatchdogRunning(appContext);
                         if (policy.has(FLAG_ANTI_DUMP) && !coreMonActive) {
-                            boolean deepScan = (cycle < 3) || (cycle % 8 == 0);
+                            boolean deepScan = (cycle == 0) || (cycle % 8 == 0);
                             if (isMemoryDumpDetected(appContext, deepScan)) {
                                 triggerMainCrash(mainHandler, /*O*/"Runtime memory / DEX dump blocked"/*O*/);
                                 return;
@@ -780,7 +785,7 @@ public final class DsProGuardProvider extends ContentProvider {
                                     triggerMainCrash(mainHandler, /*O*/"DEX integrity violation detected"/*O*/);
                                     return;
                                 }
-                            } else if (cycle % 16 == 0 && !verifyDexStructureQuick(appContext, policy.dexIntegrityEntries)) {
+                            } else if (cycle % 12 == 0 && !verifyDexStructureQuick(appContext, policy.dexIntegrityEntries)) {
                                 triggerMainCrash(mainHandler, /*O*/"DEX integrity violation detected"/*O*/);
                                 return;
                             }
@@ -1620,7 +1625,13 @@ public final class DsProGuardProvider extends ContentProvider {
                         || path.contains(/*O*/"/data/local/tmp/"/*O*/)
                         || path.contains(/*O*/"/dump"/*O*/)
                         || ((path.contains(/*O*/"/data/data/"/*O*/) || path.contains(/*O*/"/data/user/"/*O*/))
-                            && !lowerPkg.isEmpty() && !path.contains(lowerPkg)))) {
+                            && !lowerPkg.isEmpty()
+                            && !path.contains(lowerPkg)
+                            && !path.contains(/*O*/"com.google.android.gms"/*O*/)
+                            && !path.contains(/*O*/"com.android.vending"/*O*/)
+                            && !path.contains(/*O*/"com.google.android.webview"/*O*/)
+                            && !path.contains(/*O*/"com.android.webview"/*O*/)
+                            && !path.contains(/*O*/"com.android.chrome"/*O*/)))) {
                     return true;
                 }
             }
@@ -2010,7 +2021,8 @@ public final class DsProGuardProvider extends ContentProvider {
                         || (resourcesMounted && RESOURCE_VAULT_ASSET.equals(entryName));
                 boolean isCriticalFast = !skipAlreadyAuthenticatedBin
                     && ("AndroidManifest.xml".equals(entryName)
-                        || entryName.endsWith(".dex")
+                        || "classes.dex".equals(entryName)
+                        || "classes2.dex".equals(entryName)
                         || entryName.startsWith("assets/dspro_"));
                 if (isCriticalFast) {
                     String actualHex = sha256Entry(apkZip, entry);
@@ -2209,22 +2221,14 @@ public final class DsProGuardProvider extends ContentProvider {
         return new Proxy(Proxy.Type.HTTP, new InetSocketAddress(InetAddress.getLoopbackAddress(), 9));
     }
 
-    private static final class GuardedTrustManager implements X509TrustManager {
+    private static final class GuardedTrustManager extends X509ExtendedTrustManager {
         private final X509TrustManager delegate;
 
         GuardedTrustManager(X509TrustManager delegate) {
             this.delegate = delegate;
         }
 
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-            if (delegate != null) {
-                delegate.checkClientTrusted(chain, authType);
-            }
-        }
-
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+        private void inspectServerChain(X509Certificate[] chain) throws CertificateException {
             String threat = checkInMemoryCaptureThreat();
             if (threat != null) {
                 hardKillOnThreat(threat);
@@ -2240,7 +2244,57 @@ public final class DsProGuardProvider extends ContentProvider {
                     }
                 }
             }
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
             if (delegate != null) {
+                delegate.checkClientTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            if (delegate instanceof X509ExtendedTrustManager) {
+                ((X509ExtendedTrustManager) delegate).checkClientTrusted(chain, authType, socket);
+            } else if (delegate != null) {
+                delegate.checkClientTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
+            if (delegate instanceof X509ExtendedTrustManager) {
+                ((X509ExtendedTrustManager) delegate).checkClientTrusted(chain, authType, engine);
+            } else if (delegate != null) {
+                delegate.checkClientTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            inspectServerChain(chain);
+            if (delegate != null) {
+                delegate.checkServerTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) throws CertificateException {
+            inspectServerChain(chain);
+            if (delegate instanceof X509ExtendedTrustManager) {
+                ((X509ExtendedTrustManager) delegate).checkServerTrusted(chain, authType, socket);
+            } else if (delegate != null) {
+                delegate.checkServerTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) throws CertificateException {
+            inspectServerChain(chain);
+            if (delegate instanceof X509ExtendedTrustManager) {
+                ((X509ExtendedTrustManager) delegate).checkServerTrusted(chain, authType, engine);
+            } else if (delegate != null) {
                 delegate.checkServerTrusted(chain, authType);
             }
         }
@@ -2255,6 +2309,11 @@ public final class DsProGuardProvider extends ContentProvider {
         if (context == null || Process.isIsolated()) {
             return;
         }
+        long now = System.currentTimeMillis();
+        if ((now - lastAsyncCaptureScanAt) < 1500L) {
+            return;
+        }
+        lastAsyncCaptureScanAt = now;
         final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         Thread t = new Thread(new Runnable() {
             @Override
@@ -2269,6 +2328,7 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
             }
         }, /*O*/"dspro-cap-scan"/*O*/);
+        t.setPriority(Thread.MIN_PRIORITY);
         t.setDaemon(true);
         t.start();
     }

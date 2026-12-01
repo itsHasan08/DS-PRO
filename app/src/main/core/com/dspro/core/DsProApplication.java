@@ -110,7 +110,7 @@ public class DsProApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
-        DsProCoreLoader.attachResourcesIfMounted(this);
+        DsProCoreLoader.ensureRuntimeBound(realApplication != null ? realApplication : this);
         if (realApplication != null) {
             DsProCoreLoader.attachResourcesIfMounted(realApplication);
             bindRealApplicationToSystem(realApplication);

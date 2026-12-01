@@ -404,14 +404,6 @@ object ArscSecretShield {
             return true
         }
 
-        if (trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("wss://", ignoreCase = true) ||
-            trimmed.startsWith("ws://", ignoreCase = true)
-        ) {
-            return !isHarmlessSchemaUrl(trimmed)
-        }
-
         return false
     }
 
