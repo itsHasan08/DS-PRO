@@ -6,17 +6,21 @@ import android.app.Application;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.AssetManager;
 import android.content.res.Resources;
 import android.content.res.loader.ResourcesLoader;
 import android.content.res.loader.ResourcesProvider;
 import android.database.Cursor;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.ProxyInfo;
 import android.net.Uri;
 import android.os.Build;
@@ -28,11 +32,13 @@ import android.os.ParcelFileDescriptor;
 import android.os.Process;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
+import android.system.Os;
 import android.util.Log;
 import android.view.WindowManager;
 import android.widget.Toast;
 
 import dalvik.system.BaseDexClassLoader;
+import dalvik.system.DexFile;
 import dalvik.system.InMemoryDexClassLoader;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -52,17 +58,21 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.Proxy;
 import java.net.ProxySelector;
+import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.Key;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.ECGenParameterSpec;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -87,6 +97,8 @@ import javax.net.ssl.KeyManager;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Runtime protection guard compiled into ds_pro_guard.dex and injected into protected APKs.
@@ -117,9 +129,12 @@ public final class DsProGuardProvider extends ContentProvider {
     private static volatile WeakReference<Activity> shownWarningDialogActivityRef = new WeakReference<>(null);
     private static volatile ProxySelector originalProxySelector = null;
     private static volatile boolean captureNetworkGuardInstalled = false;
+    private static volatile boolean captureCallbackRegistered = false;
     private static volatile String cachedInstalledCaptureTool = null;
     private static volatile long cachedCaptureToolCheckedAt = 0L;
     private static volatile String cachedCaptureThreat = null;
+    private static volatile boolean cachedSystemMitmFound = false;
+    private static volatile long cachedSystemMitmCheckedAt = 0L;
 
     private static volatile boolean resourcesMounted = false;
     private static volatile Object cachedResourcesLoader = null;
@@ -142,31 +157,104 @@ public final class DsProGuardProvider extends ContentProvider {
         return new String(out, StandardCharsets.UTF_8);
     }
 
-    private static byte[] guardKeySlot() {
+    static final class _V {
+        static byte[] _g0b() {
+            return new byte[] {
+                (byte) 0x8E, (byte) 0x19, (byte) 0x52, (byte) 0xC6, (byte) 0x30, (byte) 0x7B, (byte) 0xEA, (byte) 0x43,
+                (byte) 0x95, (byte) 0x2D, (byte) 0x64, (byte) 0xF8, (byte) 0x0A, (byte) 0xB1, (byte) 0x57, (byte) 0xDC,
+                (byte) 0x48, (byte) 0x83, (byte) 0x1F, (byte) 0xA6, (byte) 0x6E, (byte) 0x35, (byte) 0xC9, (byte) 0x12,
+                (byte) 0x74, (byte) 0xEB, (byte) 0x20, (byte) 0x9A, (byte) 0x5B, (byte) 0x07, (byte) 0xD3, (byte) 0x61
+            };
+        }
+
+        static byte[] _r0b() {
+            return new byte[] {
+                (byte) 0xC4, (byte) 0x63, (byte) 0x9A, (byte) 0x08, (byte) 0x4D, (byte) 0xF1, (byte) 0x25, (byte) 0xB6,
+                (byte) 0x7C, (byte) 0x30, (byte) 0xE9, (byte) 0x52, (byte) 0x1B, (byte) 0x8E, (byte) 0x67, (byte) 0xD0,
+                (byte) 0x39, (byte) 0xA1, (byte) 0x44, (byte) 0xF7, (byte) 0x12, (byte) 0x8B, (byte) 0x5E, (byte) 0x06,
+                (byte) 0xD9, (byte) 0x73, (byte) 0x2A, (byte) 0xB4, (byte) 0x61, (byte) 0xE5, (byte) 0x18, (byte) 0x9F
+            };
+        }
+
+        static byte[] _m0b() {
+            return new byte[] {
+                (byte) 0x92, (byte) 0x3F, (byte) 0x76, (byte) 0xE1, (byte) 0x58, (byte) 0x14, (byte) 0xAD, (byte) 0x69,
+                (byte) 0x0B, (byte) 0xC2, (byte) 0x4E, (byte) 0x87, (byte) 0x31, (byte) 0xF5, (byte) 0x6A, (byte) 0x1D,
+                (byte) 0xB8, (byte) 0x23, (byte) 0xDF, (byte) 0x4C, (byte) 0x80, (byte) 0x57, (byte) 0x09, (byte) 0xE6,
+                (byte) 0x64, (byte) 0x1F, (byte) 0x95, (byte) 0x3A, (byte) 0xC7, (byte) 0x72, (byte) 0xA0, (byte) 0x2B
+            };
+        }
+    }
+
+    private static byte[] _g0a() {
         return new byte[] {
-            (byte) 0x7D, (byte) 0xE1, (byte) 0x48, (byte) 0xB3, (byte) 0x16, (byte) 0x9C, (byte) 0x2F, (byte) 0xA4,
-            (byte) 0x59, (byte) 0x0E, (byte) 0xC7, (byte) 0x82, (byte) 0x3B, (byte) 0xF0, (byte) 0x64, (byte) 0xD9,
-            (byte) 0x85, (byte) 0x12, (byte) 0xAA, (byte) 0x4E, (byte) 0xF7, (byte) 0x63, (byte) 0x29, (byte) 0xDC,
-            (byte) 0x05, (byte) 0x91, (byte) 0x3E, (byte) 0xB8, (byte) 0x74, (byte) 0xCA, (byte) 0x1F, (byte) 0x68
+            (byte) 0x3B, (byte) 0xF2, (byte) 0x68, (byte) 0x14, (byte) 0x9D, (byte) 0xA5, (byte) 0x41, (byte) 0x8C,
+            (byte) 0x0E, (byte) 0x73, (byte) 0xDA, (byte) 0x26, (byte) 0xB9, (byte) 0x50, (byte) 0xE4, (byte) 0x17,
+            (byte) 0x6F, (byte) 0xC0, (byte) 0x32, (byte) 0x98, (byte) 0x5D, (byte) 0x04, (byte) 0xEB, (byte) 0x79,
+            (byte) 0xA2, (byte) 0x1B, (byte) 0x84, (byte) 0x4C, (byte) 0xD1, (byte) 0x65, (byte) 0x37, (byte) 0xFA
         };
+    }
+
+    private static byte[] _r0a() {
+        return new byte[] {
+            (byte) 0x55, (byte) 0xA9, (byte) 0x1E, (byte) 0x83, (byte) 0xCC, (byte) 0x37, (byte) 0x70, (byte) 0xE2,
+            (byte) 0x24, (byte) 0x91, (byte) 0x6B, (byte) 0x0F, (byte) 0xD8, (byte) 0x46, (byte) 0xBA, (byte) 0x59,
+            (byte) 0x02, (byte) 0xFD, (byte) 0x49, (byte) 0x84, (byte) 0x6E, (byte) 0x13, (byte) 0xC5, (byte) 0x3A,
+            (byte) 0x97, (byte) 0x28, (byte) 0xE1, (byte) 0x5C, (byte) 0xB0, (byte) 0x76, (byte) 0x0D, (byte) 0xA4
+        };
+    }
+
+    private static byte[] _m0a() {
+        return new byte[] {
+            (byte) 0x4A, (byte) 0xD5, (byte) 0x21, (byte) 0x97, (byte) 0x0C, (byte) 0x68, (byte) 0xF3, (byte) 0x3E,
+            (byte) 0x85, (byte) 0xB0, (byte) 0x19, (byte) 0x74, (byte) 0xCE, (byte) 0x42, (byte) 0xA6, (byte) 0x5B,
+            (byte) 0x17, (byte) 0xE8, (byte) 0x61, (byte) 0x33, (byte) 0x9D, (byte) 0x05, (byte) 0xBC, (byte) 0x4F,
+            (byte) 0x7A, (byte) 0xD2, (byte) 0x26, (byte) 0x89, (byte) 0xEF, (byte) 0x10, (byte) 0x54, (byte) 0xC3
+        };
+    }
+
+    private static byte[] combineShards(byte[] partA, byte[] partB, int domain) {
+        byte[] out = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int a = partA[i] & 0xFF;
+            int b = partB[(i * 7 + domain) & 31] & 0xFF;
+            int rotB = ((b << 3) | (b >>> 5)) & 0xFF;
+            out[i] = (byte) ((a ^ rotB ^ ((domain + i * 17) & 0xFF)) & 0xFF);
+        }
+        return out;
+    }
+
+    private static byte[] guardKeySlot() {
+        byte[] a = _g0a();
+        byte[] b = _V._g0b();
+        try {
+            return combineShards(a, b, 0x22);
+        } finally {
+            wipe(a);
+            wipe(b);
+        }
     }
 
     private static byte[] resKeySlot() {
-        return new byte[] {
-            (byte) 0xA4, (byte) 0x58, (byte) 0xC1, (byte) 0x2E, (byte) 0x7F, (byte) 0x93, (byte) 0x0B, (byte) 0xD5,
-            (byte) 0x62, (byte) 0xE9, (byte) 0x34, (byte) 0x87, (byte) 0x1C, (byte) 0xB0, (byte) 0x4D, (byte) 0x9A,
-            (byte) 0x26, (byte) 0xF3, (byte) 0x51, (byte) 0x8E, (byte) 0x74, (byte) 0x09, (byte) 0xDA, (byte) 0x65,
-            (byte) 0x3F, (byte) 0xAC, (byte) 0x18, (byte) 0xE2, (byte) 0x91, (byte) 0x47, (byte) 0xC8, (byte) 0x30
-        };
+        byte[] a = _r0a();
+        byte[] b = _V._r0b();
+        try {
+            return combineShards(a, b, 0x33);
+        } finally {
+            wipe(a);
+            wipe(b);
+        }
     }
 
     private static byte[] mixKeySlot() {
-        return new byte[] {
-            (byte) 0x3C, (byte) 0x89, (byte) 0xF4, (byte) 0x12, (byte) 0x6A, (byte) 0xD1, (byte) 0x47, (byte) 0x9E,
-            (byte) 0x20, (byte) 0x7B, (byte) 0xC6, (byte) 0x53, (byte) 0xE5, (byte) 0x18, (byte) 0x82, (byte) 0xAF,
-            (byte) 0x41, (byte) 0x95, (byte) 0x0E, (byte) 0x67, (byte) 0xBD, (byte) 0x34, (byte) 0xF8, (byte) 0x72,
-            (byte) 0x19, (byte) 0xCA, (byte) 0x56, (byte) 0x8D, (byte) 0x2F, (byte) 0xE3, (byte) 0x04, (byte) 0x71
-        };
+        byte[] a = _m0a();
+        byte[] b = _V._m0b();
+        try {
+            return combineShards(a, b, 0x44);
+        } finally {
+            wipe(a);
+            wipe(b);
+        }
     }
 
     private static final class GuardPolicy {
@@ -352,11 +440,13 @@ public final class DsProGuardProvider extends ContentProvider {
         byte[] resSeed = null;
         byte[] mixSeed = null;
         byte[] headerMask = null;
+        byte[] manifestSha256 = null;
         try (ZipFile zip = new ZipFile(apkPath)) {
             ZipEntry entry = zip.getEntry(RESOURCE_VAULT_ASSET);
             if (entry == null) {
                 return;
             }
+            manifestSha256 = sha256ZipEntryBytes(zip, /*O*/"AndroidManifest.xml"/*O*/);
             try (InputStream in = zip.getInputStream(entry)) {
                 ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.max(4096L, entry.getSize()));
                 byte[] buf = new byte[16384];
@@ -377,6 +467,7 @@ public final class DsProGuardProvider extends ContentProvider {
             md.update(mixSeed);
             md.update(/*O*/":RM:"/*O*/.getBytes(StandardCharsets.UTF_8));
             md.update(pkgBytes);
+            md.update(manifestSha256, 0, 16);
             headerMask = md.digest();
 
             salt = new byte[16];
@@ -394,7 +485,8 @@ public final class DsProGuardProvider extends ContentProvider {
             md.update(pkgBytes);
             md.update(mixSeed);
             md.update(salt);
-            md.update(/*O*/":DSPRO_RES_V6:"/*O*/.getBytes(StandardCharsets.UTF_8));
+            md.update(manifestSha256);
+            md.update(/*O*/":DSPRO_RES_V7:"/*O*/.getBytes(StandardCharsets.UTF_8));
             key = md.digest();
             Cipher cipher = Cipher.getInstance(/*O*/"AES/GCM/NoPadding"/*O*/);
             cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
@@ -458,6 +550,7 @@ public final class DsProGuardProvider extends ContentProvider {
             wipe(resSeed);
             wipe(mixSeed);
             wipe(headerMask);
+            wipe(manifestSha256);
         }
     }
 
@@ -582,10 +675,7 @@ public final class DsProGuardProvider extends ContentProvider {
                     break;
                 case 0x47C:
                     if (policy.has(FLAG_DEX_INTEGRITY)) {
-                        boolean dexOk = coreInitialized
-                            ? verifyDexIntegrity(context, policy.dexIntegrityEntries)
-                            : verifyDexStructureQuick(context, policy.dexIntegrityEntries);
-                        if (!dexOk) {
+                        if (!verifyDexStructureQuick(context, policy.dexIntegrityEntries)) {
                             crashWithReason(/*O*/"DEX integrity violation detected"/*O*/);
                         }
                     }
@@ -594,7 +684,7 @@ public final class DsProGuardProvider extends ContentProvider {
                 case 0x591:
                     if (policy.has(FLAG_ANTI_TAMPERING)) {
                         installCaptureResistantNetworkGuard(context);
-                        String captureFailure = checkNetworkCaptureFailure(context, true);
+                        String captureFailure = checkNetworkCaptureFailure(context, false, false);
                         if (captureFailure != null) {
                             hardKillOnThreat(captureFailure);
                         } else if (!verifyCriticalApkIntegrity(context, policy.integrityEntries, coreInitialized)) {
@@ -628,9 +718,9 @@ public final class DsProGuardProvider extends ContentProvider {
                         try {
                             long sleepMs;
                             if (policy.has(FLAG_ANTI_TAMPERING)) {
-                                sleepMs = 350L;
+                                sleepMs = (cycle < 5) ? 350L : 750L;
                             } else if (policy.has(FLAG_ANTI_DUMP)) {
-                                sleepMs = (cycle < 25) ? 300L : 1000L;
+                                sleepMs = (cycle < 10) ? 350L : 1000L;
                             } else {
                                 sleepMs = (cycle < 5) ? 800L : 5000L;
                             }
@@ -642,7 +732,8 @@ public final class DsProGuardProvider extends ContentProvider {
                     try {
                         if (policy.has(FLAG_ANTI_TAMPERING)) {
                             ensureCaptureNetworkGuardIntact(appContext);
-                            String captureFailure = checkNetworkCaptureFailure(appContext, (cycle % 8 == 0));
+                            boolean deepCap = (cycle < 3) || (cycle % 10 == 0);
+                            String captureFailure = checkNetworkCaptureFailure(appContext, deepCap, true);
                             if (captureFailure != null) {
                                 cachedCaptureThreat = captureFailure;
                                 hardKillOnThreat(captureFailure);
@@ -654,7 +745,7 @@ public final class DsProGuardProvider extends ContentProvider {
                                     hardKillOnThreat(/*O*/"APK tampering detected"/*O*/);
                                     return;
                                 }
-                            } else if (cycle % 170 == 0 && !verifyCriticalApkIntegrity(appContext, policy.integrityEntries, isCoreInitialized(appContext))) {
+                            } else if (cycle % 40 == 0 && !verifyCriticalApkIntegrity(appContext, policy.integrityEntries, isCoreInitialized(appContext))) {
                                 hardKillOnThreat(/*O*/"APK tampering detected"/*O*/);
                                 return;
                             }
@@ -662,7 +753,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         if (policy.has(FLAG_DEVICE_CERTIFICATE)) {
                             boolean runAttestation = !attestedOnce;
                             attestedOnce = true;
-                            if (runAttestation || (cycle % 12 == 0)) {
+                            if (runAttestation || (cycle % 24 == 0)) {
                                 String certFailure = checkDeviceCertificateFailure(appContext, runAttestation);
                                 if (certFailure != null) {
                                     warnAndScheduleCrash(appContext, /*O*/"Device Certificate Warning"/*O*/, certFailure);
@@ -676,7 +767,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         }
                         boolean coreMonActive = isCoreWatchdogRunning(appContext);
                         if (policy.has(FLAG_ANTI_DUMP) && !coreMonActive) {
-                            boolean deepScan = (cycle < 10) || (cycle % 4 == 0);
+                            boolean deepScan = (cycle < 3) || (cycle % 8 == 0);
                             if (isMemoryDumpDetected(appContext, deepScan)) {
                                 triggerMainCrash(mainHandler, /*O*/"Runtime memory / DEX dump blocked"/*O*/);
                                 return;
@@ -689,7 +780,7 @@ public final class DsProGuardProvider extends ContentProvider {
                                     triggerMainCrash(mainHandler, /*O*/"DEX integrity violation detected"/*O*/);
                                     return;
                                 }
-                            } else if (cycle % 12 == 0 && !verifyDexStructureQuick(appContext, policy.dexIntegrityEntries)) {
+                            } else if (cycle % 16 == 0 && !verifyDexStructureQuick(appContext, policy.dexIntegrityEntries)) {
                                 triggerMainCrash(mainHandler, /*O*/"DEX integrity violation detected"/*O*/);
                                 return;
                             }
@@ -835,6 +926,7 @@ public final class DsProGuardProvider extends ContentProvider {
         byte[] guardSeed = null;
         byte[] mixSeed = null;
         byte[] headerMask = null;
+        byte[] manifestSha256 = null;
         try (InputStream in = context.getAssets().open(POLICY_ASSET)) {
             ByteArrayOutputStream out = new ByteArrayOutputStream(1024);
             byte[] buf = new byte[4096];
@@ -853,6 +945,9 @@ public final class DsProGuardProvider extends ContentProvider {
         }
 
         try {
+            try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
+                manifestSha256 = sha256ZipEntryBytes(apkZip, /*O*/"AndroidManifest.xml"/*O*/);
+            }
             guardSeed = guardKeySlot();
             mixSeed = mixKeySlot();
             byte[] pkgBytes = pkg.getBytes(StandardCharsets.UTF_8);
@@ -860,6 +955,7 @@ public final class DsProGuardProvider extends ContentProvider {
             md.update(mixSeed);
             md.update(/*O*/":GM:"/*O*/.getBytes(StandardCharsets.UTF_8));
             md.update(pkgBytes);
+            md.update(manifestSha256, 0, 16);
             headerMask = md.digest();
 
             salt = new byte[16];
@@ -877,7 +973,8 @@ public final class DsProGuardProvider extends ContentProvider {
             md.update(pkgBytes);
             md.update(mixSeed);
             md.update(salt);
-            md.update(/*O*/":DSPRO_GCFG_V6:"/*O*/.getBytes(StandardCharsets.UTF_8));
+            md.update(manifestSha256);
+            md.update(/*O*/":DSPRO_GCFG_V7:"/*O*/.getBytes(StandardCharsets.UTF_8));
             keyBytes = md.digest();
 
             Cipher cipher = Cipher.getInstance(/*O*/"AES/GCM/NoPadding"/*O*/);
@@ -935,6 +1032,7 @@ public final class DsProGuardProvider extends ContentProvider {
             wipe(guardSeed);
             wipe(mixSeed);
             wipe(headerMask);
+            wipe(manifestSha256);
         }
     }
 
@@ -1338,58 +1436,61 @@ public final class DsProGuardProvider extends ContentProvider {
         try (BufferedReader reader = new BufferedReader(new FileReader(/*O*/"/proc/self/maps"/*O*/), 16384)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String lower = line.toLowerCase(Locale.US);
-                if (!foundPkgApk && lowerPkg != null && lower.contains(lowerPkg) && lower.contains(".apk")) {
+                if (line.indexOf('/') < 0 && line.indexOf('[') < 0 && line.indexOf(':') < 0) {
+                    continue;
+                }
+                if (!foundPkgApk && lowerPkg != null && containsIgnoreCase(line, lowerPkg) && containsIgnoreCase(line, ".apk")) {
                     foundPkgApk = true;
                 }
-                if (lower.contains(/*O*/"blackdex"/*O*/)
-                    || lower.contains(/*O*/"blackbox"/*O*/)
-                    || lower.contains(/*O*/"libnmmvm"/*O*/)
-                    || lower.contains(/*O*/"dumpdex"/*O*/)
-                    || lower.contains(/*O*/"fupk3"/*O*/)
-                    || lower.contains(/*O*/"libfart"/*O*/)
-                    || lower.contains(/*O*/"fart_art"/*O*/)
-                    || lower.contains(/*O*/"youpk"/*O*/)
-                    || lower.contains(/*O*/"dexdump"/*O*/)
-                    || lower.contains(/*O*/"drizzledumper"/*O*/)
-                    || lower.contains(/*O*/"dexextractor"/*O*/)
-                    || lower.contains(/*O*/"frida-agent"/*O*/)
-                    || lower.contains(/*O*/"frida-gadget"/*O*/)
-                    || lower.contains(/*O*/"frida-server"/*O*/)
-                    || lower.contains(/*O*/"frida-helper"/*O*/)
-                    || lower.contains(/*O*/"libgadget"/*O*/)
-                    || lower.contains(/*O*/".gadget.so"/*O*/)
-                    || lower.contains(/*O*/"re.frida"/*O*/)
-                    || lower.contains(/*O*/"memfd:frida"/*O*/)
-                    || lower.contains(/*O*/"libfrida"/*O*/)
-                    || lower.contains(/*O*/"libhluda"/*O*/)
-                    || lower.contains(/*O*/"hluda-"/*O*/)
-                    || lower.contains(/*O*/"libflorida"/*O*/)
-                    || lower.contains(/*O*/"florida-"/*O*/)
-                    || lower.contains(/*O*/"linjector"/*O*/)
-                    || lower.contains(/*O*/"lspatch"/*O*/)
-                    || lower.contains(/*O*/"liblspatch"/*O*/)
-                    || lower.contains(/*O*/"sigbypass"/*O*/)
-                    || lower.contains(/*O*/"bin.mt.plus"/*O*/)
-                    || lower.contains(/*O*/"cc.binmt"/*O*/)
-                    || lower.contains(/*O*/"npmanager"/*O*/)
-                    || lower.contains(/*O*/"np_hook"/*O*/)
-                    || lower.contains(/*O*/"sandhook"/*O*/)
-                    || lower.contains(/*O*/"libyahfa"/*O*/)
-                    || lower.contains(/*O*/"libpine"/*O*/)
-                    || lower.contains(/*O*/"libepic"/*O*/)
-                    || lower.contains(/*O*/"libwhale"/*O*/)
-                    || lower.contains(/*O*/"libdobby"/*O*/)
-                    || lower.contains(/*O*/"libsubstrate"/*O*/)
-                    || lower.contains(/*O*/"zygisk"/*O*/)
-                    || lower.contains(/*O*/"shamiko"/*O*/)
-                    || lower.contains(/*O*/"lspd"/*O*/)
-                    || lower.contains(/*O*/"lsposed"/*O*/)
-                    || lower.contains(/*O*/"edxposed"/*O*/)
-                    || lower.contains(/*O*/"xposedbridge"/*O*/)
-                    || lower.contains(/*O*/"libxposed"/*O*/)
-                    || lower.contains(/*O*/"libriru"/*O*/)
-                    || (lower.contains(/*O*/"/data/local/tmp/"/*O*/) && (lower.contains(".so") || lower.contains(".dex")))) {
+                if (containsIgnoreCase(line, /*O*/"blackdex"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"blackbox"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libnmmvm"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"dumpdex"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"fupk3"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libfart"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"fart_art"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"youpk"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"dexdump"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"drizzledumper"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"dexextractor"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"frida-agent"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"frida-gadget"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"frida-server"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"frida-helper"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libgadget"/*O*/)
+                    || containsIgnoreCase(line, /*O*/".gadget.so"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"re.frida"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:frida"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libfrida"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libhluda"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"hluda-"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libflorida"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"florida-"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"linjector"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"lspatch"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"liblspatch"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"sigbypass"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"bin.mt.plus"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"cc.binmt"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"npmanager"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"np_hook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"sandhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libyahfa"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libpine"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libepic"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libwhale"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libdobby"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libsubstrate"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"zygisk"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"shamiko"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"lspd"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"lsposed"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"edxposed"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"xposedbridge"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libxposed"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libriru"/*O*/)
+                    || (containsIgnoreCase(line, /*O*/"/data/local/tmp/"/*O*/)
+                        && (containsIgnoreCase(line, ".so") || containsIgnoreCase(line, ".dex")))) {
                     return true;
                 }
             }
@@ -1399,10 +1500,40 @@ public final class DsProGuardProvider extends ContentProvider {
         return requirePkgApk && !foundPkgApk;
     }
 
+    private static boolean containsIgnoreCase(String text, String lowerNeedle) {
+        if (text == null || lowerNeedle == null) {
+            return false;
+        }
+        int needleLen = lowerNeedle.length();
+        if (needleLen == 0) {
+            return true;
+        }
+        int limit = text.length() - needleLen;
+        if (limit < 0) {
+            return false;
+        }
+        char firstLower = lowerNeedle.charAt(0);
+        char firstUpper = (firstLower >= 'a' && firstLower <= 'z') ? (char) (firstLower - 32) : firstLower;
+        for (int i = 0; i <= limit; i++) {
+            char c = text.charAt(i);
+            if (c != firstLower && c != firstUpper) {
+                continue;
+            }
+            if (text.regionMatches(true, i, lowerNeedle, 0, needleLen)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean hasHookedSystemMethods() {
         try {
             Method doFinalMethod = Cipher.class.getDeclaredMethod("doFinal", byte[].class);
             if (Modifier.isNative(doFinalMethod.getModifiers())) {
+                return true;
+            }
+            Method initMethod = Cipher.class.getDeclaredMethod("init", int.class, Key.class, AlgorithmParameterSpec.class);
+            if (Modifier.isNative(initMethod.getModifiers())) {
                 return true;
             }
             Method digestMethod = MessageDigest.class.getDeclaredMethod("digest", byte[].class);
@@ -1426,6 +1557,13 @@ public final class DsProGuardProvider extends ContentProvider {
                     return true;
                 }
             }
+            try {
+                Method openDex = DexFile.class.getDeclaredMethod("openDexFile", String.class, String.class, int.class);
+                if (Modifier.isNative(openDex.getModifiers())) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
         } catch (Throwable ignored) {
         }
         return false;
@@ -1440,7 +1578,22 @@ public final class DsProGuardProvider extends ContentProvider {
                 return false;
             }
             for (File fd : fds) {
-                String path = safeLower(fd.getCanonicalPath());
+                String rawPath;
+                try {
+                    rawPath = Os.readlink(fd.getAbsolutePath());
+                } catch (Throwable ignored) {
+                    continue;
+                }
+                if (rawPath == null || rawPath.isEmpty()) {
+                    continue;
+                }
+                if (rawPath.startsWith("socket:[")
+                    || rawPath.startsWith("pipe:[")
+                    || rawPath.startsWith("anon_inode:")
+                    || rawPath.startsWith("/dev/")) {
+                    continue;
+                }
+                String path = safeLower(rawPath);
                 if (path.contains(/*O*/"frida-agent"/*O*/)
                     || path.contains(/*O*/"frida-gadget"/*O*/)
                     || path.contains(/*O*/"frida-server"/*O*/)
@@ -1836,6 +1989,7 @@ public final class DsProGuardProvider extends ContentProvider {
             return false;
         }
         try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
+            int expectedDexCount = 0;
             int verified = 0;
             for (String row : entries) {
                 int sep = row.indexOf('|');
@@ -1844,6 +1998,9 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 String expectedHex = row.substring(0, sep).trim().toLowerCase(Locale.US);
                 String entryName = row.substring(sep + 1).trim();
+                if (isRootClassesDex(entryName)) {
+                    expectedDexCount++;
+                }
                 ZipEntry entry = apkZip.getEntry(entryName);
                 if (entry == null) {
                     return false;
@@ -1863,6 +2020,18 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 verified++;
             }
+            if (expectedDexCount > 0) {
+                int apkDexCount = 0;
+                Enumeration<? extends ZipEntry> zipEntries = apkZip.entries();
+                while (zipEntries.hasMoreElements()) {
+                    if (isRootClassesDex(zipEntries.nextElement().getName())) {
+                        apkDexCount++;
+                    }
+                }
+                if (apkDexCount != expectedDexCount) {
+                    return false;
+                }
+            }
             return verified > 0;
         } catch (Throwable t) {
             return false;
@@ -1874,6 +2043,7 @@ public final class DsProGuardProvider extends ContentProvider {
             return false;
         }
         try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
+            int expectedDexCount = 0;
             int verified = 0;
             for (String row : entries) {
                 int sep = row.indexOf('|');
@@ -1882,6 +2052,9 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 String expectedHex = row.substring(0, sep).trim().toLowerCase(Locale.US);
                 String entryName = row.substring(sep + 1).trim();
+                if (isRootClassesDex(entryName)) {
+                    expectedDexCount++;
+                }
                 ZipEntry entry = apkZip.getEntry(entryName);
                 if (entry == null) {
                     return false;
@@ -1892,10 +2065,38 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 verified++;
             }
+            if (expectedDexCount > 0) {
+                int apkDexCount = 0;
+                Enumeration<? extends ZipEntry> zipEntries = apkZip.entries();
+                while (zipEntries.hasMoreElements()) {
+                    if (isRootClassesDex(zipEntries.nextElement().getName())) {
+                        apkDexCount++;
+                    }
+                }
+                if (apkDexCount != expectedDexCount) {
+                    return false;
+                }
+            }
             return verified > 0;
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    private static byte[] sha256ZipEntryBytes(ZipFile zip, String entryName) throws Exception {
+        ZipEntry e = zip.getEntry(entryName);
+        if (e == null) {
+            throw new SecurityException(/*O*/"Security archive tampered"/*O*/);
+        }
+        MessageDigest md = MessageDigest.getInstance(/*O*/"SHA-256"/*O*/);
+        try (InputStream in = zip.getInputStream(e)) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                md.update(buf, 0, n);
+            }
+        }
+        return md.digest();
     }
 
     private static String sha256Entry(ZipFile zip, ZipEntry entry) throws Exception {
@@ -1914,8 +2115,8 @@ public final class DsProGuardProvider extends ContentProvider {
         try (BufferedReader reader = new BufferedReader(new FileReader(tcpPath))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String lower = line.toLowerCase(Locale.US);
-                if ((lower.contains(":69a2 ") || lower.contains(":69a3 ")) && lower.contains(" 0a ")) {
+                if ((containsIgnoreCase(line, ":69a2 ") || containsIgnoreCase(line, ":69a3 "))
+                    && containsIgnoreCase(line, " 0a ")) {
                     return true;
                 }
             }
@@ -1928,9 +2129,8 @@ public final class DsProGuardProvider extends ContentProvider {
         try (BufferedReader reader = new BufferedReader(new FileReader(filePath))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String lower = line.toLowerCase(Locale.US);
                 for (String needle : needles) {
-                    if (lower.contains(needle)) {
+                    if (containsIgnoreCase(line, needle)) {
                         return true;
                     }
                 }
@@ -2009,6 +2209,48 @@ public final class DsProGuardProvider extends ContentProvider {
         return new Proxy(Proxy.Type.HTTP, new InetSocketAddress(InetAddress.getLoopbackAddress(), 9));
     }
 
+    private static final class GuardedTrustManager implements X509TrustManager {
+        private final X509TrustManager delegate;
+
+        GuardedTrustManager(X509TrustManager delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            if (delegate != null) {
+                delegate.checkClientTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+            String threat = checkInMemoryCaptureThreat();
+            if (threat != null) {
+                hardKillOnThreat(threat);
+                throw new CertificateException(threat);
+            }
+            if (chain != null) {
+                for (X509Certificate cert : chain) {
+                    if (cert != null && isCaptureMitmCert(cert)) {
+                        String msg = /*O*/"MITM SSL capture certificate detected"/*O*/;
+                        cachedCaptureThreat = msg;
+                        hardKillOnThreat(msg);
+                        throw new CertificateException(msg);
+                    }
+                }
+            }
+            if (delegate != null) {
+                delegate.checkServerTrusted(chain, authType);
+            }
+        }
+
+        @Override
+        public X509Certificate[] getAcceptedIssuers() {
+            return delegate != null ? delegate.getAcceptedIssuers() : new X509Certificate[0];
+        }
+    }
+
     private static void triggerAsyncCaptureScan(final Context context) {
         if (context == null || Process.isIsolated()) {
             return;
@@ -2018,7 +2260,7 @@ public final class DsProGuardProvider extends ContentProvider {
             @Override
             public void run() {
                 try {
-                    String err = checkNetworkCaptureFailure(appCtx, true);
+                    String err = checkNetworkCaptureFailure(appCtx, true, true);
                     if (err != null) {
                         cachedCaptureThreat = err;
                         hardKillOnThreat(err);
@@ -2035,7 +2277,7 @@ public final class DsProGuardProvider extends ContentProvider {
         if (context == null || Process.isIsolated()) {
             return;
         }
-        Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
+        final Context appCtx = context.getApplicationContext() != null ? context.getApplicationContext() : context;
         try {
             ProxySelector current = ProxySelector.getDefault();
             if (!(current instanceof GuardedProxySelector)) {
@@ -2045,6 +2287,81 @@ public final class DsProGuardProvider extends ContentProvider {
             captureNetworkGuardInstalled = true;
         } catch (Throwable ignored) {
         }
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init((KeyStore) null);
+            X509TrustManager platformTm = null;
+            for (TrustManager tm : tmf.getTrustManagers()) {
+                if (tm instanceof X509TrustManager) {
+                    platformTm = (X509TrustManager) tm;
+                    break;
+                }
+            }
+            if (platformTm != null) {
+                SSLContext sslCtx = SSLContext.getInstance(/*O*/"TLS"/*O*/);
+                sslCtx.init(null, new TrustManager[] { new GuardedTrustManager(platformTm) }, null);
+                HttpsURLConnection.setDefaultSSLSocketFactory(sslCtx.getSocketFactory());
+            }
+        } catch (Throwable ignored) {
+        }
+        if (!captureCallbackRegistered) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm != null) {
+                    ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+                        @Override
+                        public void onAvailable(Network network) {
+                            handleNetworkChange(appCtx);
+                        }
+
+                        @Override
+                        public void onCapabilitiesChanged(Network network, NetworkCapabilities nc) {
+                            if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                                handleNetworkChange(appCtx);
+                            }
+                        }
+
+                        @Override
+                        public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                            if (lp != null && isActiveProxyInfo(lp.getHttpProxy())) {
+                                cachedCaptureThreat = /*O*/"Network HTTP proxy interception detected"/*O*/;
+                                hardKillOnThreat(cachedCaptureThreat);
+                                return;
+                            }
+                            if (lp != null && hasCaptureVpnSignature(lp)) {
+                                cachedCaptureThreat = /*O*/"VPN packet capture tunnel blocked"/*O*/;
+                                hardKillOnThreat(cachedCaptureThreat);
+                                return;
+                            }
+                            handleNetworkChange(appCtx);
+                        }
+                    };
+                    cm.registerDefaultNetworkCallback(cb);
+                    cm.registerNetworkCallback(
+                        new NetworkRequest.Builder()
+                            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                            .build(),
+                        cb
+                    );
+                    captureCallbackRegistered = true;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void handleNetworkChange(final Context appCtx) {
+        if (appCtx == null) {
+            return;
+        }
+        String quickErr = checkFastNetworkCaptureFailure(appCtx, true, false);
+        if (quickErr != null) {
+            cachedCaptureThreat = quickErr;
+            hardKillOnThreat(quickErr);
+            return;
+        }
+        triggerAsyncCaptureScan(appCtx);
     }
 
     private static void ensureCaptureNetworkGuardIntact(Context context) {
@@ -2064,6 +2381,8 @@ public final class DsProGuardProvider extends ContentProvider {
                         || cls.contains(/*O*/"proxypin"/*O*/)
                         || cls.contains(/*O*/"netcapture"/*O*/)
                         || cls.contains(/*O*/"tpacketcapture"/*O*/)
+                        || cls.contains(/*O*/"httptoolkit"/*O*/)
+                        || cls.contains(/*O*/"stormsniffer"/*O*/)
                         || cls.contains(/*O*/"charles"/*O*/)
                         || cls.contains(/*O*/"fiddler"/*O*/)
                         || cls.contains(/*O*/"mitmproxy"/*O*/)
@@ -2125,21 +2444,21 @@ public final class DsProGuardProvider extends ContentProvider {
         return null;
     }
 
-    private static String checkNetworkCaptureFailure(Context context, boolean deepScan) {
+    private static String checkNetworkCaptureFailure(Context context, boolean deepScan, boolean allowSlowIo) {
         String installedCaptureTool = findInstalledCaptureToolLabel(context, deepScan);
         if (installedCaptureTool != null) {
             return /*O*/"Packet capture tool detected ("/*O*/ + installedCaptureTool + ")";
         }
-        String fast = checkFastNetworkCaptureFailure(context, true);
+        String fast = checkFastNetworkCaptureFailure(context, true, allowSlowIo);
         if (fast != null) {
             return fast;
         }
-        if (!deepScan) {
-            return null;
-        }
-        String mitmErr = checkMitmCertificates();
+        String mitmErr = checkMitmCertificates(deepScan && allowSlowIo);
         if (mitmErr != null) {
             return mitmErr;
+        }
+        if (!deepScan) {
+            return null;
         }
         if (containsInFile(
             /*O*/"/proc/net/unix"/*O*/,
@@ -2151,6 +2470,7 @@ public final class DsProGuardProvider extends ContentProvider {
             /*O*/"proxypin"/*O*/,
             /*O*/"netcapture"/*O*/,
             /*O*/"tpacketcapture"/*O*/,
+            /*O*/"httptoolkit"/*O*/,
             /*O*/"tun2socks"/*O*/,
             /*O*/"hev-socks5"/*O*/,
             /*O*/"badvpn"/*O*/
@@ -2164,7 +2484,7 @@ public final class DsProGuardProvider extends ContentProvider {
         return null;
     }
 
-    private static String checkFastNetworkCaptureFailure(Context context, boolean includeProxySelectorProbe) {
+    private static String checkFastNetworkCaptureFailure(Context context, boolean includeProxySelectorProbe, boolean allowLoopbackProbe) {
         String inMem = checkInMemoryCaptureThreat();
         if (inMem != null) {
             return inMem;
@@ -2192,9 +2512,18 @@ public final class DsProGuardProvider extends ContentProvider {
                         for (Network net : allNets) {
                             if (net == null) continue;
                             NetworkCapabilities nc = cm.getNetworkCapabilities(net);
-                            if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            boolean isVpn = nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+                            if (isVpn) {
                                 vpnTransport = true;
-                                break;
+                            }
+                            LinkProperties lp = cm.getLinkProperties(net);
+                            if (lp != null) {
+                                if (isActiveProxyInfo(lp.getHttpProxy())) {
+                                    return /*O*/"Network HTTP proxy interception detected"/*O*/;
+                                }
+                                if (isVpn && hasCaptureVpnSignature(lp)) {
+                                    return /*O*/"Packet capture VPN tunnel blocked"/*O*/;
+                                }
                             }
                         }
                     }
@@ -2208,7 +2537,7 @@ public final class DsProGuardProvider extends ContentProvider {
             if (tool != null) {
                 return /*O*/"Packet capture tool active ("/*O*/ + tool + /*O*/" VPN)"/*O*/;
             }
-            if (hasLocalCaptureProxyPortListening()) {
+            if (hasLocalCaptureProxyPortListening(allowLoopbackProbe)) {
                 return /*O*/"Packet capture VPN tunnel blocked ("/*O*/
                     + (activeTunnel != null ? activeTunnel : /*O*/"VPN"/*O*/)
                     + ")";
@@ -2245,6 +2574,34 @@ public final class DsProGuardProvider extends ContentProvider {
             }
         }
         return null;
+    }
+
+    private static boolean hasCaptureVpnSignature(LinkProperties lp) {
+        try {
+            List<LinkAddress> addrs = lp.getLinkAddresses();
+            if (addrs != null) {
+                for (LinkAddress la : addrs) {
+                    if (la == null || la.getAddress() == null) {
+                        continue;
+                    }
+                    String ip = la.getAddress().getHostAddress();
+                    if (ip != null && (ip.startsWith(/*O*/"10.1.10."/*O*/) || ip.startsWith(/*O*/"10.215.173."/*O*/))) {
+                        return true;
+                    }
+                }
+            }
+            String domains = safeLower(lp.getDomains());
+            if (domains.contains(/*O*/"httpcanary"/*O*/)
+                || domains.contains(/*O*/"reqable"/*O*/)
+                || domains.contains(/*O*/"pcapdroid"/*O*/)
+                || domains.contains(/*O*/"proxypin"/*O*/)
+                || domains.contains(/*O*/"sslcapture"/*O*/)
+                || domains.contains(/*O*/"httptoolkit"/*O*/)) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static boolean isActiveProxyInfo(ProxyInfo info) {
@@ -2332,7 +2689,7 @@ public final class DsProGuardProvider extends ContentProvider {
             return null;
         }
         long now = System.currentTimeMillis();
-        if (!forceRefresh && cachedCaptureToolCheckedAt > 0L && (now - cachedCaptureToolCheckedAt) < 3000L) {
+        if (!forceRefresh && cachedCaptureToolCheckedAt > 0L && (now - cachedCaptureToolCheckedAt) < 15000L) {
             return cachedInstalledCaptureTool;
         }
         PackageManager pm;
@@ -2347,12 +2704,19 @@ public final class DsProGuardProvider extends ContentProvider {
         String[][] knownTools = new String[][] {
             { /*O*/"com.guoshi.httpcanary"/*O*/, /*O*/"HttpCanary"/*O*/ },
             { /*O*/"com.guoshi.httpcanary.premium"/*O*/, /*O*/"HttpCanary"/*O*/ },
+            { /*O*/"com.guoshi.httpcanary.pro"/*O*/, /*O*/"HttpCanary"/*O*/ },
+            { /*O*/"com.guoshi.httpcanary.mod"/*O*/, /*O*/"HttpCanary"/*O*/ },
             { /*O*/"app.greyshirts.sslcapture"/*O*/, /*O*/"Packet Capture"/*O*/ },
+            { /*O*/"app.greyshirts.sslcapture.pro"/*O*/, /*O*/"Packet Capture"/*O*/ },
             { /*O*/"com.emanuelef.remote_capture"/*O*/, /*O*/"PCAPdroid"/*O*/ },
+            { /*O*/"com.emanuelef.remote_capture.debug"/*O*/, /*O*/"PCAPdroid"/*O*/ },
             { /*O*/"com.reqable.android"/*O*/, /*O*/"Reqable"/*O*/ },
+            { /*O*/"com.reqable.android.pro"/*O*/, /*O*/"Reqable"/*O*/ },
             { /*O*/"com.network.proxy"/*O*/, /*O*/"ProxyPin"/*O*/ },
+            { /*O*/"com.network.proxypin"/*O*/, /*O*/"ProxyPin"/*O*/ },
             { /*O*/"com.minhui.networkcapture"/*O*/, /*O*/"NetCapture"/*O*/ },
             { /*O*/"com.minhui.networkcapture.pro"/*O*/, /*O*/"NetCapture"/*O*/ },
+            { /*O*/"com.huaban.networkcapture"/*O*/, /*O*/"NetCapture"/*O*/ },
             { /*O*/"jp.co.taosoftware.android.packetcapture"/*O*/, /*O*/"tPacketCapture"/*O*/ },
             { /*O*/"jp.co.taosoftware.android.packetcapturepro"/*O*/, /*O*/"tPacketCapture"/*O*/ },
             { /*O*/"com.egorovandreyrm.pcapremote"/*O*/, /*O*/"PCAP Remote"/*O*/ },
@@ -2360,7 +2724,9 @@ public final class DsProGuardProvider extends ContentProvider {
             { /*O*/"com.evbadroid.proxymon"/*O*/, /*O*/"ProxyMon"/*O*/ },
             { /*O*/"com.xk72.charles"/*O*/, /*O*/"Charles Proxy"/*O*/ },
             { /*O*/"org.proxydroid"/*O*/, /*O*/"ProxyDroid"/*O*/ },
-            { /*O*/"com.stormsniffer"/*O*/, /*O*/"Storm Sniffer"/*O*/ }
+            { /*O*/"com.stormsniffer"/*O*/, /*O*/"Storm Sniffer"/*O*/ },
+            { /*O*/"tech.httptoolkit.android"/*O*/, /*O*/"HTTP Toolkit"/*O*/ },
+            { /*O*/"tech.httptoolkit.android.v1"/*O*/, /*O*/"HTTP Toolkit"/*O*/ }
         };
         String found = null;
         for (String[] pair : knownTools) {
@@ -2372,16 +2738,81 @@ public final class DsProGuardProvider extends ContentProvider {
             } catch (Throwable ignored) {
             }
         }
+        if (found == null) {
+            try {
+                List<ResolveInfo> vpnServices = pm.queryIntentServices(new Intent(/*O*/"android.net.VpnService"/*O*/), 0);
+                if (vpnServices != null) {
+                    for (ResolveInfo ri : vpnServices) {
+                        if (ri == null || ri.serviceInfo == null) {
+                            continue;
+                        }
+                        String combined = safeLower(ri.serviceInfo.packageName) + " " + safeLower(ri.serviceInfo.name);
+                        if (isCaptureServiceKeyword(combined)) {
+                            found = ri.serviceInfo.packageName;
+                            break;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         cachedInstalledCaptureTool = found;
         cachedCaptureToolCheckedAt = now;
         return found;
     }
 
-    private static String checkMitmCertificates() {
+    private static boolean isCaptureServiceKeyword(String s) {
+        return s.contains(/*O*/"httpcanary"/*O*/)
+            || s.contains(/*O*/"reqable"/*O*/)
+            || s.contains(/*O*/"pcapdroid"/*O*/)
+            || s.contains(/*O*/"sslcapture"/*O*/)
+            || s.contains(/*O*/"packetcapture"/*O*/)
+            || s.contains(/*O*/"tpacketcapture"/*O*/)
+            || s.contains(/*O*/"proxypin"/*O*/)
+            || s.contains(/*O*/"netcapture"/*O*/)
+            || s.contains(/*O*/"stormsniffer"/*O*/)
+            || s.contains(/*O*/"httptoolkit"/*O*/)
+            || s.contains(/*O*/"mitmproxy"/*O*/)
+            || s.contains(/*O*/"sandroproxy"/*O*/)
+            || s.contains(/*O*/"pcapremote"/*O*/)
+            || s.contains(/*O*/"proxymon"/*O*/);
+    }
+
+    private static boolean isCaptureMitmCert(X509Certificate x509) {
+        String info = safeLower(x509.getSubjectX500Principal().getName())
+            + " "
+            + safeLower(x509.getIssuerX500Principal().getName());
+        return info.contains(/*O*/"httpcanary"/*O*/)
+            || info.contains(/*O*/"greyshirts"/*O*/)
+            || info.contains(/*O*/"packet capture"/*O*/)
+            || info.contains(/*O*/"pcapdroid"/*O*/)
+            || info.contains(/*O*/"reqable"/*O*/)
+            || info.contains(/*O*/"proxypin"/*O*/)
+            || info.contains(/*O*/"mitmproxy"/*O*/)
+            || info.contains(/*O*/"portswigger"/*O*/)
+            || info.contains(/*O*/"charles"/*O*/)
+            || info.contains(/*O*/"fiddler"/*O*/)
+            || info.contains(/*O*/"do_not_trust"/*O*/)
+            || info.contains(/*O*/"netcapture"/*O*/)
+            || info.contains(/*O*/"sslcapture"/*O*/)
+            || info.contains(/*O*/"tpacketcapture"/*O*/)
+            || info.contains(/*O*/"sandroproxy"/*O*/)
+            || info.contains(/*O*/"stormsniffer"/*O*/)
+            || info.contains(/*O*/"httptoolkit"/*O*/)
+            || info.contains(/*O*/"movecert"/*O*/);
+    }
+
+    private static String checkMitmCertificates(boolean scanSystemStore) {
         try {
             KeyStore ks = KeyStore.getInstance(/*O*/"AndroidCAStore"/*O*/);
             ks.load(null);
             Enumeration<String> aliases = ks.aliases();
+            long now = System.currentTimeMillis();
+            boolean refreshSystemCerts = scanSystemStore && (cachedSystemMitmCheckedAt == 0L || (now - cachedSystemMitmCheckedAt) >= 60000L);
+            if (!refreshSystemCerts && cachedSystemMitmFound) {
+                return /*O*/"MITM SSL capture certificate detected"/*O*/;
+            }
+            boolean foundSystemMitm = false;
             while (aliases != null && aliases.hasMoreElements()) {
                 String alias = aliases.nextElement();
                 if (alias == null) {
@@ -2390,34 +2821,19 @@ public final class DsProGuardProvider extends ContentProvider {
                 if (alias.startsWith("user:")) {
                     return /*O*/"User MITM SSL certificate installed"/*O*/;
                 }
-                if (alias.startsWith("system:")) {
+                if (refreshSystemCerts && alias.startsWith("system:")) {
                     Certificate cert = ks.getCertificate(alias);
-                    if (cert instanceof X509Certificate) {
-                        X509Certificate x509 = (X509Certificate) cert;
-                        String info = safeLower(x509.getSubjectX500Principal().getName())
-                            + " "
-                            + safeLower(x509.getIssuerX500Principal().getName());
-                        if (info.contains(/*O*/"httpcanary"/*O*/)
-                            || info.contains(/*O*/"greyshirts"/*O*/)
-                            || info.contains(/*O*/"packet capture"/*O*/)
-                            || info.contains(/*O*/"pcapdroid"/*O*/)
-                            || info.contains(/*O*/"reqable"/*O*/)
-                            || info.contains(/*O*/"proxypin"/*O*/)
-                            || info.contains(/*O*/"mitmproxy"/*O*/)
-                            || info.contains(/*O*/"portswigger"/*O*/)
-                            || info.contains(/*O*/"charles"/*O*/)
-                            || info.contains(/*O*/"fiddler"/*O*/)
-                            || info.contains(/*O*/"do_not_trust"/*O*/)
-                            || info.contains(/*O*/"netcapture"/*O*/)
-                            || info.contains(/*O*/"sslcapture"/*O*/)
-                            || info.contains(/*O*/"tpacketcapture"/*O*/)
-                            || info.contains(/*O*/"sandroproxy"/*O*/)
-                            || info.contains(/*O*/"stormsniffer"/*O*/)
-                            || info.contains(/*O*/"httptoolkit"/*O*/)
-                            || info.contains(/*O*/"movecert"/*O*/)) {
-                            return /*O*/"MITM SSL capture certificate detected"/*O*/;
-                        }
+                    if (cert instanceof X509Certificate && isCaptureMitmCert((X509Certificate) cert)) {
+                        foundSystemMitm = true;
+                        break;
                     }
+                }
+            }
+            if (refreshSystemCerts) {
+                cachedSystemMitmFound = foundSystemMitm;
+                cachedSystemMitmCheckedAt = now;
+                if (foundSystemMitm) {
+                    return /*O*/"MITM SSL capture certificate detected"/*O*/;
                 }
             }
         } catch (Throwable ignored) {
@@ -2425,7 +2841,7 @@ public final class DsProGuardProvider extends ContentProvider {
         return null;
     }
 
-    private static boolean hasLocalCaptureProxyPortListening() {
+    private static boolean hasLocalCaptureProxyPortListening(boolean allowLoopbackProbe) {
         // Dedicated sniffer/proxy ports in /proc/net/tcp:
         // 8888=22B8 (Charles/ProxyPin/Reqable), 8899=22C3, 8866=22A2 (Fiddler), 8877=22AD, 23456=5BA0
         String[] portHexes = new String[] {
@@ -2436,12 +2852,11 @@ public final class DsProGuardProvider extends ContentProvider {
             try (BufferedReader reader = new BufferedReader(new FileReader(path))) {
                 String line;
                 while ((line = reader.readLine()) != null) {
-                    String lower = line.toLowerCase(Locale.US);
-                    if (!lower.contains(" 0a ")) {
+                    if (!containsIgnoreCase(line, " 0a ")) {
                         continue;
                     }
                     for (String pHex : portHexes) {
-                        if (lower.contains(pHex)) {
+                        if (containsIgnoreCase(line, pHex)) {
                             return true;
                         }
                     }
@@ -2449,7 +2864,33 @@ public final class DsProGuardProvider extends ContentProvider {
             } catch (Throwable ignored) {
             }
         }
+        if (allowLoopbackProbe) {
+            int[] capturePorts = new int[] { 8888, 8899, 8866, 8877, 9099, 23456, 8080, 9090, 9000 };
+            for (int port : capturePorts) {
+                if (isLocalPortListening(port)) {
+                    return true;
+                }
+            }
+        }
         return false;
+    }
+
+    private static boolean isLocalPortListening(int port) {
+        Socket socket = null;
+        try {
+            socket = new Socket();
+            socket.connect(new InetSocketAddress(InetAddress.getLoopbackAddress(), port), 15);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     private static String checkNetworkSslHooks() {

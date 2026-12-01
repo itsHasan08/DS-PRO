@@ -12,16 +12,40 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 final class DsProHostClassLoader extends PathClassLoader {
 
-    private final Object[] vault;
+    private final Object[] _v0;
+    private final int _vSalt;
     private final ConcurrentHashMap<String, Class<?>> classCache = new ConcurrentHashMap<>(512);
 
     DsProHostClassLoader(String librarySearchPath, ClassLoader parent, ClassLoader memLoader) {
         super("", librarySearchPath, parent);
-        this.vault = new Object[]{ memLoader };
+        int salt = System.identityHashCode(this) & 1;
+        this._vSalt = salt;
+        Object[] slot = new Object[2];
+        slot[salt ^ 1] = memLoader;
+        slot[salt] = parent;
+        this._v0 = slot;
+    }
+
+    static byte[] _k0b() {
+        return new byte[] {
+            (byte) 0x71, (byte) 0x2E, (byte) 0xC9, (byte) 0x54, (byte) 0xB8, (byte) 0x03, (byte) 0x96, (byte) 0xDA,
+            (byte) 0x4F, (byte) 0x82, (byte) 0x15, (byte) 0xEC, (byte) 0x63, (byte) 0xA7, (byte) 0x38, (byte) 0xF0,
+            (byte) 0x29, (byte) 0x9D, (byte) 0x6A, (byte) 0x0B, (byte) 0xD4, (byte) 0x51, (byte) 0x88, (byte) 0x3E,
+            (byte) 0xC2, (byte) 0x47, (byte) 0xF5, (byte) 0x1E, (byte) 0x90, (byte) 0x6C, (byte) 0xB3, (byte) 0x25
+        };
+    }
+
+    static byte[] _k2b() {
+        return new byte[] {
+            (byte) 0x92, (byte) 0x3F, (byte) 0x76, (byte) 0xE1, (byte) 0x58, (byte) 0x14, (byte) 0xAD, (byte) 0x69,
+            (byte) 0x0B, (byte) 0xC2, (byte) 0x4E, (byte) 0x87, (byte) 0x31, (byte) 0xF5, (byte) 0x6A, (byte) 0x1D,
+            (byte) 0xB8, (byte) 0x23, (byte) 0xDF, (byte) 0x4C, (byte) 0x80, (byte) 0x57, (byte) 0x09, (byte) 0xE6,
+            (byte) 0x64, (byte) 0x1F, (byte) 0x95, (byte) 0x3A, (byte) 0xC7, (byte) 0x72, (byte) 0xA0, (byte) 0x2B
+        };
     }
 
     private ClassLoader mem() {
-        return (ClassLoader) vault[0];
+        return (ClassLoader) _v0[_vSalt ^ 1];
     }
 
     private static boolean isSystemOrCorePrefix(String name) {
@@ -142,6 +166,15 @@ final class DsProHostClassLoader extends PathClassLoader {
         ResourceBridgeClassLoader(ClassLoader bootParent, ClassLoader resourceDelegate) {
             super(bootParent);
             this.resourceDelegate = resourceDelegate;
+        }
+
+        static byte[] _k2a() {
+            return new byte[] {
+                (byte) 0x4A, (byte) 0xD5, (byte) 0x21, (byte) 0x97, (byte) 0x0C, (byte) 0x68, (byte) 0xF3, (byte) 0x3E,
+                (byte) 0x85, (byte) 0xB0, (byte) 0x19, (byte) 0x74, (byte) 0xCE, (byte) 0x42, (byte) 0xA6, (byte) 0x5B,
+                (byte) 0x17, (byte) 0xE8, (byte) 0x61, (byte) 0x33, (byte) 0x9D, (byte) 0x05, (byte) 0xBC, (byte) 0x4F,
+                (byte) 0x7A, (byte) 0xD2, (byte) 0x26, (byte) 0x89, (byte) 0xEF, (byte) 0x10, (byte) 0x54, (byte) 0xC3
+            };
         }
 
         @Override

@@ -18,6 +18,15 @@ public class DsProApplication extends Application {
     private Application realApplication;
     private Context attachedBase;
 
+    static byte[] _k1b() {
+        return new byte[] {
+            (byte) 0xC4, (byte) 0x63, (byte) 0x9A, (byte) 0x08, (byte) 0x4D, (byte) 0xF1, (byte) 0x25, (byte) 0xB6,
+            (byte) 0x7C, (byte) 0x30, (byte) 0xE9, (byte) 0x52, (byte) 0x1B, (byte) 0x8E, (byte) 0x67, (byte) 0xD0,
+            (byte) 0x39, (byte) 0xA1, (byte) 0x44, (byte) 0xF7, (byte) 0x12, (byte) 0x8B, (byte) 0x5E, (byte) 0x06,
+            (byte) 0xD9, (byte) 0x73, (byte) 0x2A, (byte) 0xB4, (byte) 0x61, (byte) 0xE5, (byte) 0x18, (byte) 0x9F
+        };
+    }
+
     @Override
     protected void attachBaseContext(Context base) {
         super.attachBaseContext(base);
@@ -32,7 +41,8 @@ public class DsProApplication extends Application {
             DsProCoreLoader.DecryptedBundle bundle = DsProCoreLoader.decryptAll(
                 base.getPackageCodePath(),
                 base.getPackageName(),
-                dataDir
+                dataDir,
+                base
             );
             DsProCoreLoader.injectIntoHostClassLoader(base.getClassLoader(), bundle.dexBuffers);
             if (Build.VERSION.SDK_INT >= 27) {

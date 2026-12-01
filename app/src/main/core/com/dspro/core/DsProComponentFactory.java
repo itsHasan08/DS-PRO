@@ -29,7 +29,8 @@ public final class DsProComponentFactory extends AppComponentFactory {
             DsProCoreLoader.DecryptedBundle bundle = DsProCoreLoader.decryptAll(
                 aInfo.sourceDir,
                 aInfo.packageName,
-                aInfo.dataDir
+                aInfo.dataDir,
+                null
             );
             String librarySearchPath = buildLibrarySearchPath(aInfo);
             ClassLoader bootParent = (cl != null && cl.getParent() != null) ? cl.getParent() : cl;

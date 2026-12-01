@@ -269,20 +269,55 @@ class ExampleUnitTest {
             null
         }
 
-        val coreSeed = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.CORE_KEY_SENTINEL)
-            ?: ApkProtectionProcessor.CORE_KEY_SENTINEL.copyOf()
-        val guardSeed = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.GUARD_KEY_SENTINEL)
-            ?: ApkProtectionProcessor.GUARD_KEY_SENTINEL.copyOf()
+        val coreA = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.CORE_A_SENTINEL)
+        val coreB = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.CORE_B_SENTINEL)
+        val coreSeed = if (coreA != null && coreB != null) {
+            ApkProtectionProcessor.combineShards(coreA, coreB, 0x11)
+        } else {
+            ApkProtectionProcessor.CORE_KEY_SENTINEL.copyOf()
+        }
 
-        val coreResSeed = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.RES_KEY_SENTINEL)
-        val guardResSeed = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.RES_KEY_SENTINEL)
+        val guardA = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.GUARD_A_SENTINEL)
+        val guardB = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.GUARD_B_SENTINEL)
+        val guardSeed = if (guardA != null && guardB != null) {
+            ApkProtectionProcessor.combineShards(guardA, guardB, 0x22)
+        } else {
+            ApkProtectionProcessor.GUARD_KEY_SENTINEL.copyOf()
+        }
+
+        val coreResA = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.RES_A_SENTINEL)
+        val coreResB = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.RES_B_SENTINEL)
+        val coreResSeed = if (coreResA != null && coreResB != null) {
+            ApkProtectionProcessor.combineShards(coreResA, coreResB, 0x33)
+        } else {
+            null
+        }
+        val guardResA = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.RES_A_SENTINEL)
+        val guardResB = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.RES_B_SENTINEL)
+        val guardResSeed = if (guardResA != null && guardResB != null) {
+            ApkProtectionProcessor.combineShards(guardResA, guardResB, 0x33)
+        } else {
+            null
+        }
         if (coreResSeed != null && guardResSeed != null) {
             assertArrayEquals("RES key slot mismatch between core and guard dex", coreResSeed, guardResSeed)
         }
         val resSeed = coreResSeed ?: guardResSeed ?: ApkProtectionProcessor.RES_KEY_SENTINEL.copyOf()
 
-        val coreMixSeed = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.MIX_KEY_SENTINEL)
-        val guardMixSeed = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.MIX_KEY_SENTINEL)
+        val coreMixA = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.MIX_A_SENTINEL)
+        val coreMixB = readSlotOrNull(protectedCoreDex, effTemplateCore, ApkProtectionProcessor.MIX_B_SENTINEL)
+        val coreMixSeed = if (coreMixA != null && coreMixB != null) {
+            ApkProtectionProcessor.combineShards(coreMixA, coreMixB, 0x44)
+        } else {
+            null
+        }
+        val guardMixA = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.MIX_A_SENTINEL)
+        val guardMixB = readSlotOrNull(protectedGuardDex, effTemplateGuard, ApkProtectionProcessor.MIX_B_SENTINEL)
+        val guardMixSeed = if (guardMixA != null && guardMixB != null) {
+            ApkProtectionProcessor.combineShards(guardMixA, guardMixB, 0x44)
+        } else {
+            null
+        }
         if (coreMixSeed != null && guardMixSeed != null) {
             assertArrayEquals("MIX key slot mismatch between core and guard dex", coreMixSeed, guardMixSeed)
         }
@@ -307,7 +342,10 @@ class ExampleUnitTest {
             ?: throw AssertionError("Missing encrypted DS PRO container $containerName")
         val seeds = extractPolymorphicSeeds(zip, templateCoreDex, templateGuardDex)
         val coreDexBytes = zip.getInputStream(zip.getEntry("classes.dex")).use { it.readBytes() }
+        val manifestBytes = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).use { it.readBytes() }
         val sha256 = MessageDigest.getInstance("SHA-256")
+        val manifestSha256 = sha256.digest(manifestBytes)
+        sha256.reset()
         val coreDexSha256 = sha256.digest(coreDexBytes)
         val guardEntry = zip.getEntry(ApkProtectionProcessor.guardConfigAssetPath(packageName))
         val guardDexSha256 = if (guardEntry != null) {
@@ -332,6 +370,7 @@ class ExampleUnitTest {
                 sha256.update(":CM:".toByteArray(Charsets.UTF_8))
                 sha256.update(pkgBytes)
                 sha256.update(coreDexSha256, 0, 16)
+                sha256.update(manifestSha256, 0, 16)
                 val headerMask = sha256.digest()
                 val salt = ByteArray(16) { k -> (maskedSalt[k].toInt() xor headerMask[k].toInt()).toByte() }
                 val metaIv = ByteArray(12) { k -> (maskedMetaIv[k].toInt() xor headerMask[16 + k].toInt()).toByte() }
@@ -343,7 +382,8 @@ class ExampleUnitTest {
                 sha256.update(salt)
                 sha256.update(coreDexSha256)
                 sha256.update(guardDexSha256)
-                sha256.update(":V6M:".toByteArray(Charsets.UTF_8))
+                sha256.update(manifestSha256)
+                sha256.update(":V7M:".toByteArray(Charsets.UTF_8))
                 val bindingMask = sha256.digest()
                 val pepper = ByteArray(32) { i ->
                     (maskedPepper[i].toInt() xor bindingMask[i].toInt()).toByte()
@@ -356,6 +396,7 @@ class ExampleUnitTest {
                 sha256.update(salt)
                 sha256.update(coreDexSha256)
                 sha256.update(guardDexSha256)
+                sha256.update(manifestSha256)
                 sha256.update(pkgBytes)
                 var metaKey = sha256.digest()
                 for (round in 0 until 4096) {
@@ -410,6 +451,7 @@ class ExampleUnitTest {
                     sha256.update(":DEX:$idx:$ivHex".toByteArray(Charsets.UTF_8))
                     sha256.update(seeds.mixSeed)
                     sha256.update(coreDexSha256)
+                    sha256.update(manifestSha256)
                     val entryKey = sha256.digest()
                     val entryKeySpec = SecretKeySpec(entryKey, "AES")
 
@@ -469,12 +511,16 @@ class ExampleUnitTest {
             ?: throw AssertionError("Missing encrypted Guard policy $guardName")
         val blob = zip.getInputStream(entry).use { it.readBytes() }
         assertTrue(blob.size > 28)
+        val manifestBytes = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).use { it.readBytes() }
         val seeds = extractPolymorphicSeeds(zip, templateCoreDex, templateGuardDex)
         val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
         val md = MessageDigest.getInstance("SHA-256")
+        val manifestSha256 = md.digest(manifestBytes)
+        md.reset()
         md.update(seeds.mixSeed)
         md.update(":GM:".toByteArray(Charsets.UTF_8))
         md.update(pkgBytes)
+        md.update(manifestSha256, 0, 16)
         val headerMask = md.digest()
 
         val salt = ByteArray(16) { i -> (blob[i].toInt() xor headerMask[i].toInt()).toByte() }
@@ -485,7 +531,8 @@ class ExampleUnitTest {
         md.update(pkgBytes)
         md.update(seeds.mixSeed)
         md.update(salt)
-        md.update(":DSPRO_GCFG_V6:".toByteArray(Charsets.UTF_8))
+        md.update(manifestSha256)
+        md.update(":DSPRO_GCFG_V7:".toByteArray(Charsets.UTF_8))
         val key = md.digest()
 
         val plainBytes = Cipher.getInstance("AES/GCM/NoPadding").run {
@@ -507,12 +554,16 @@ class ExampleUnitTest {
             ?: throw AssertionError("Missing encrypted Resource Vault $vaultPath")
         val blob = zip.getInputStream(entry).use { it.readBytes() }
         assertTrue(blob.size > 28)
+        val manifestBytes = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).use { it.readBytes() }
         val seeds = extractPolymorphicSeeds(zip, templateCoreDex, templateGuardDex)
         val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
         val md = MessageDigest.getInstance("SHA-256")
+        val manifestSha256 = md.digest(manifestBytes)
+        md.reset()
         md.update(seeds.mixSeed)
         md.update(":RM:".toByteArray(Charsets.UTF_8))
         md.update(pkgBytes)
+        md.update(manifestSha256, 0, 16)
         val headerMask = md.digest()
 
         val salt = ByteArray(16) { i -> (blob[i].toInt() xor headerMask[i].toInt()).toByte() }
@@ -523,7 +574,8 @@ class ExampleUnitTest {
         md.update(pkgBytes)
         md.update(seeds.mixSeed)
         md.update(salt)
-        md.update(":DSPRO_RES_V6:".toByteArray(Charsets.UTF_8))
+        md.update(manifestSha256)
+        md.update(":DSPRO_RES_V7:".toByteArray(Charsets.UTF_8))
         val key = md.digest()
 
         val plainZip = Cipher.getInstance("AES/GCM/NoPadding").run {
@@ -951,10 +1003,10 @@ class ExampleUnitTest {
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "lspatch"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "frida-gadget"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "sPackageManager"))
-        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":V6M:"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":V7M:"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":CM:"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":RM:"))
-        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":DSPRO_RES_V6:"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":DSPRO_RES_V7:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "blackdex"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "/proc/self/maps"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "/proc/self/wchan"))
@@ -964,8 +1016,8 @@ class ExampleUnitTest {
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "sPackageManager"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":GM:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":RM:"))
-        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_GCFG_V6:"))
-        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_RES_V6:"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_GCFG_V7:"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_RES_V7:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "com.android.vending"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "ro.boot.verifiedbootstate"))
         assertFalse("Stop-the-world getAllStackTraces must not remain in core dex", DexPatcher.containsAsciiMarker(coreBytes, "getAllStackTraces"))
@@ -1059,10 +1111,14 @@ class ExampleUnitTest {
                 assertTrue(DexPatcher.isValidDex(outGuardDex))
                 assertFalse("Protected core DEX must be polymorphic/hardened vs template", outCoreDex.contentEquals(coreBytes))
                 assertFalse("Protected guard DEX must be polymorphic/hardened vs template", outGuardDex.contentEquals(guardBytes))
-                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.CORE_KEY_SENTINEL))
-                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.MIX_KEY_SENTINEL))
-                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.GUARD_KEY_SENTINEL))
-                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.MIX_KEY_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.CORE_A_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.CORE_B_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.MIX_A_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.MIX_B_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.GUARD_A_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.GUARD_B_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.MIX_A_SENTINEL))
+                assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outGuardDex, ApkProtectionProcessor.MIX_B_SENTINEL))
                 val (_, extraStripCore) = DexPatcher.stripDebugInfo(outCoreDex)
                 val (_, extraStripGuard) = DexPatcher.stripDebugInfo(outGuardDex)
                 assertEquals(0, extraStripCore.debugInfosCleared + extraStripCore.sourceFilesCleared)
@@ -1620,7 +1676,7 @@ class ExampleUnitTest {
                 assertTrue(summary?.allowsBackup == true)
                 assertTrue(summary?.hasGuardProvider == true)
 
-                // Decrypt the dspro_res.bin vault APK using V6 polymorphic helper and verify STORED methods + contents
+                // Decrypt the dspro_res.bin vault APK using V7 polymorphic helper and verify STORED methods + contents
                 val plainVaultApk = decryptResourceVaultBytes(zip, "com.assist.target")
                 val vaultFile = File(tempDir, "decrypted_vault.apk").apply { writeBytes(plainVaultApk) }
                 ZipFile(vaultFile).use { vaultZip ->
@@ -2558,7 +2614,28 @@ class ExampleUnitTest {
                         assertTrue(runCatching { decryptResourceVault(crossZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
                     }
 
-                    // Legacy V5 formula MUST fail against V6 resource & guard blobs
+                    // Tampering AndroidManifest.xml by 1 byte MUST break V7 decryption of core, guard, and resource vaults
+                    val tamperedManifestApk = File(tempDir, "tampered_manifest.apk")
+                    val origManifest = zip1.getInputStream(zip1.getEntry("AndroidManifest.xml")).readBytes()
+                    val flippedManifest = origManifest.copyOf().apply {
+                        this[this.size - 1] = (this[this.size - 1].toInt() xor 0x01).toByte()
+                    }
+                    ZipOutputStream(FileOutputStream(tamperedManifestApk)).use { zout ->
+                        zip1.entries().asSequence().forEach { ze ->
+                            if (ze.isDirectory) return@forEach
+                            zout.putNextEntry(ZipEntry(ze.name))
+                            val bytes = if (ze.name == "AndroidManifest.xml") flippedManifest else zip1.getInputStream(ze).readBytes()
+                            zout.write(bytes)
+                            zout.closeEntry()
+                        }
+                    }
+                    ZipFile(tamperedManifestApk).use { tamperedZip ->
+                        assertTrue(runCatching { decryptCorePayloads(tamperedZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
+                        assertTrue(runCatching { decryptGuardPolicy(tamperedZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
+                        assertTrue(runCatching { decryptResourceVault(tamperedZip, "com.dspro.protection", coreBytes, guardBytes) }.isFailure)
+                    }
+
+                    // Legacy V5 and V6 formulas MUST fail against V7 resource & guard blobs
                     val resBlob1 = zip1.getInputStream(zip1.getEntry(ApkProtectionProcessor.RESOURCE_VAULT_ASSET)).readBytes()
                     val v5ResAttempt = runCatching {
                         val s = resBlob1.copyOfRange(0, 16)
@@ -2571,6 +2648,29 @@ class ExampleUnitTest {
                         }
                     }
                     assertTrue(v5ResAttempt.isFailure)
+
+                    val v6ResAttempt = runCatching {
+                        val md = MessageDigest.getInstance("SHA-256")
+                        val pkgBytes = "com.dspro.protection".toByteArray(Charsets.UTF_8)
+                        md.update(seeds1.mixSeed)
+                        md.update(":RM:".toByteArray(Charsets.UTF_8))
+                        md.update(pkgBytes)
+                        val hm = md.digest()
+                        val s = ByteArray(16) { i -> (resBlob1[i].toInt() xor hm[i].toInt()).toByte() }
+                        val iv = ByteArray(12) { i -> (resBlob1[16 + i].toInt() xor hm[16 + i].toInt()).toByte() }
+                        md.reset()
+                        md.update(seeds1.resSeed)
+                        md.update(pkgBytes)
+                        md.update(seeds1.mixSeed)
+                        md.update(s)
+                        md.update(":DSPRO_RES_V6:".toByteArray(Charsets.UTF_8))
+                        val k = md.digest()
+                        Cipher.getInstance("AES/GCM/NoPadding").run {
+                            init(Cipher.DECRYPT_MODE, SecretKeySpec(k, "AES"), GCMParameterSpec(128, iv))
+                            doFinal(resBlob1, 28, resBlob1.size - 28)
+                        }
+                    }
+                    assertTrue(v6ResAttempt.isFailure)
 
                     val guardBlob1 = zip1.getInputStream(zip1.getEntry(ApkProtectionProcessor.GUARD_POLICY_ASSET)).readBytes()
                     val v5GuardAttempt = runCatching {
@@ -2589,6 +2689,58 @@ class ExampleUnitTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun `v7 capture queries include VpnService intent and arsc shield preserves ui keys while masking secrets`() {
+        val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest(
+            packageName = "com.v7.capture",
+            debuggable = false,
+            allowBackup = false,
+        )
+        val patched = AxmlManifestPatcher.patch(
+            rawManifest,
+            AxmlPatchOptions(
+                injectGuardProvider = true,
+                ensureCaptureQueries = true,
+                packageName = "com.v7.capture",
+            ),
+        )
+        assertTrue(patched.captureQueriesInjected)
+        val intentActions = AxmlManifestPatcher.inspectIntentQueriesForTest(patched.manifestBytes)
+        assertTrue(intentActions.contains("android.net.VpnService"))
+        val pkgQueries = AxmlManifestPatcher.inspectPlayQueriesForTest(patched.manifestBytes)
+        assertTrue(pkgQueries.contains("tech.httptoolkit.android"))
+        assertTrue(pkgQueries.contains("com.reqable.android"))
+
+        val repatched = AxmlManifestPatcher.patch(
+            patched.manifestBytes,
+            AxmlPatchOptions(
+                injectGuardProvider = true,
+                ensureCaptureQueries = true,
+                packageName = "com.v7.capture",
+            ),
+        )
+        assertEquals(intentActions, AxmlManifestPatcher.inspectIntentQueriesForTest(repatched.manifestBytes))
+        assertEquals(pkgQueries, AxmlManifestPatcher.inspectPlayQueriesForTest(repatched.manifestBytes))
+
+        val arsc = buildSyntheticArscWithStrings(
+            packageName = "com.v7.capture",
+            entries = listOf(
+                "login_hint" to "Enter https:// or email",
+                "server_error" to "Connection failed",
+                "mongo_dsn" to "mongodb+srv://admin:pass@cluster.mongodb.net/prod",
+                "stripe_live" to "sk_live_51N9a8b7c6d5e4f3g2h1",
+                "supabase_url" to "https://xyzcompany.supabase.co/rest/v1",
+            ),
+        )
+        val redactRes = ArscSecretShield.redactSensitiveStrings(arsc)
+        assertEquals(3, redactRes.redactedCount)
+        assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Enter https:// or email"))
+        assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Connection failed"))
+        assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "mongodb.net"))
+        assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "sk_live_"))
+        assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "supabase.co"))
     }
 }
 

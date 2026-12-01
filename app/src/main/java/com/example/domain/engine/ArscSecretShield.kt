@@ -146,6 +146,47 @@ object ArscSecretShield {
         "bearer",
         "password",
         "passwd",
+        "secret",
+        "token",
+        "public_key",
+        "encryption",
+        "cipher",
+        "aes_",
+        "hmac",
+        "salt",
+        "endpoint",
+        "merchant",
+        "gateway",
+        "license",
+        "bot_id",
+        "chat_id",
+        "channel_id",
+        "agora",
+        "zego",
+        "twilio",
+        "sendgrid",
+        "mapbox",
+        "amplitude",
+        "mixpanel",
+        "branch",
+        "revenuecat",
+        "ad_unit",
+        "banner_id",
+        "interstitial",
+        "rewarded",
+        "native_id",
+        "app_open",
+        "client_key",
+        "app_token",
+        "api_token",
+        "backend_host",
+        "server_host",
+        "socket_host",
+        "graphql_url",
+        "cdn_url",
+        "upload_url",
+        "config_url",
+        "remote_url",
     )
 
     private val SAFE_UI_KEY_PREFIXES = listOf(
@@ -169,6 +210,31 @@ object ArscSecretShield {
         "fcm_fallback_notification_",
     )
 
+    private val SAFE_UI_KEY_SUFFIXES = listOf(
+        "_hint",
+        "_title",
+        "_label",
+        "_msg",
+        "_message",
+        "_error",
+        "_err",
+        "_desc",
+        "_description",
+        "_text",
+        "_btn",
+        "_button",
+        "_toast",
+        "_prompt",
+        "_placeholder",
+        "_dialog",
+        "_summary",
+        "_subtitle",
+        "_tooltip",
+        "_header",
+        "_footer",
+        "_tab",
+    )
+
     private val HARMLESS_URL_HOSTS = listOf(
         "schemas.android.com",
         "www.w3.org",
@@ -185,7 +251,10 @@ object ArscSecretShield {
     private val FIREBASE_APP_ID_REGEX = Regex("""\b\d+:\d+:(?:android|ios|web):[0-9a-fA-F]{6,}\b""")
     private val GOOGLE_API_KEY_REGEX = Regex("""AIza[0-9A-Za-z_-]{16,}""")
     private val CLOUD_DOMAIN_REGEX = Regex(
-        """(?i)(firebaseio\.com|firebasedatabase\.app|firebaseapp\.com|firebasestorage\.app|firebasestorage\.googleapis\.com|firestore\.googleapis\.com|identitytoolkit\.googleapis\.com|securetoken\.googleapis\.com|firebaseappcheck\.googleapis\.com|firebaseremoteconfig\.googleapis\.com|firebaseinstallations\.googleapis\.com|fcm\.googleapis\.com|web\.app|appspot\.com|cloudfunctions\.net|run\.app|apps\.googleusercontent\.com|supabase\.co|supabase\.in|appwrite\.io|herokuapp\.com|onrender\.com|workers\.dev|vercel\.app|netlify\.app|amazonaws\.com|cloudfront\.net|azurewebsites\.net|000webhostapp\.com|infinityfreeapp\.com|pythonanywhere\.com|ngrok\.io|ngrok-free\.app|trycloudflare\.com|mongodb\.net|back4app\.io|convex\.cloud|convex\.site)""",
+        """(?i)(firebaseio\.com|firebasedatabase\.app|firebaseapp\.com|firebasestorage\.app|firebasestorage\.googleapis\.com|firestore\.googleapis\.com|identitytoolkit\.googleapis\.com|securetoken\.googleapis\.com|firebaseappcheck\.googleapis\.com|firebaseremoteconfig\.googleapis\.com|firebaseinstallations\.googleapis\.com|fcm\.googleapis\.com|web\.app|appspot\.com|cloudfunctions\.net|run\.app|apps\.googleusercontent\.com|supabase\.co|supabase\.in|appwrite\.io|herokuapp\.com|onrender\.com|workers\.dev|vercel\.app|netlify\.app|amazonaws\.com|cloudfront\.net|azurewebsites\.net|000webhostapp\.com|infinityfreeapp\.com|pythonanywhere\.com|ngrok\.io|ngrok-free\.app|trycloudflare\.com|mongodb\.net|back4app\.io|convex\.cloud|convex\.site|algolia\.net|algolianet\.com|amplitude\.com|mixpanel\.com|onesignal\.com|revenuecat\.com|sentry\.io|ingest\.sentry\.io|branch\.io|bnc\.lt|digitaloceanspaces\.com|upstash\.io|planetscale\.com|neon\.tech|turso\.tech|railway\.app|fly\.dev|deno\.dev|pocketbase\.io)""",
+    )
+    private val CONNECTION_URI_REGEX = Regex(
+        """(?i)\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|redis|rediss|amqp|mqtt|mqtts|ftp|ftps|rtmp|rtmps)://[^\s"']+""",
     )
     private val FIREBASE_STORAGE_GS_REGEX = Regex("""(?i)\bgs://[a-z0-9._-]+""")
     private val ADMOB_ID_REGEX = Regex("""\bca-app-pub-\d{10,}[~/]\d{8,}\b""")
@@ -193,7 +262,7 @@ object ArscSecretShield {
     private val LEGACY_FCM_REGEX = Regex("""\bAAAA[0-9A-Za-z_-]{7}:[0-9A-Za-z_-]{40,}\b""")
     private val TELEGRAM_BOT_REGEX = Regex("""\b\d{7,12}:AA[0-9A-Za-z_-]{25,}\b""")
     private val JWT_REGEX = Regex("""eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*""")
-    private val TOKEN_PREFIX_REGEX = Regex("""(sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|rzp_live_|rzp_test_|ghp_|gho_|ghu_|github_pat_|xox[baprs]-|AKIA[0-9A-Z]{16}|-----BEGIN )""")
+    private val TOKEN_PREFIX_REGEX = Regex("""(sk_live_|sk_test_|pk_live_|pk_test_|rk_live_|rk_test_|rzp_live_|rzp_test_|whsec_|ghp_|gho_|ghu_|github_pat_|glpat-|xox[baprs]-|ya29\.[0-9A-Za-z_-]{20,}|GOCSPX-[0-9A-Za-z_-]{16,}|SG\.[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN )""")
     private val BARE_IPV4_ENDPOINT_REGEX = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5}|/[A-Za-z0-9._~/?#&=-]+)""")
 
     private data class ParsedStringPool(
@@ -372,13 +441,15 @@ object ArscSecretShield {
 
     private fun isSafeFrameworkUiKey(key: String): Boolean {
         val lower = key.lowercase()
-        return SAFE_UI_KEY_PREFIXES.any { lower.startsWith(it) }
+        return SAFE_UI_KEY_PREFIXES.any { lower.startsWith(it) } ||
+            SAFE_UI_KEY_SUFFIXES.any { lower.endsWith(it) }
     }
 
     private fun matchesHardSecretValue(value: String): Boolean {
         return GOOGLE_API_KEY_REGEX.containsMatchIn(value) ||
             FIREBASE_APP_ID_REGEX.containsMatchIn(value) ||
             CLOUD_DOMAIN_REGEX.containsMatchIn(value) ||
+            CONNECTION_URI_REGEX.containsMatchIn(value) ||
             FIREBASE_STORAGE_GS_REGEX.containsMatchIn(value) ||
             ADMOB_ID_REGEX.containsMatchIn(value) ||
             ANALYTICS_ID_REGEX.containsMatchIn(value) ||

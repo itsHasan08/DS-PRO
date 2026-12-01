@@ -193,13 +193,11 @@ object DexPatcher {
             }
         }
 
-        val sha256 = MessageDigest.getInstance("SHA-256")
+        val strWords = deriveStringStreamWords(stringKey)
         val seenDataOffsets = HashSet<Int>()
         var patchOffsets = IntArray(1024)
         var patchLengths = IntArray(1024)
         var patchCount = 0
-        val metaBuf = ByteArray(6)
-        val digestBuf = ByteArray(32)
 
         for (idx in 0 until stringIdsSize) {
             if (protectedStringIndices[idx]) continue
@@ -222,7 +220,7 @@ object DexPatcher {
             val byteLen = scanPos - dataStart
             if (byteLen < 2 || byteLen > 65535) continue
 
-            applyAsciiStreamXor(out, dataStart, byteLen, stringKey, sha256, metaBuf, digestBuf)
+            applyAsciiStreamXorWords(out, dataStart, byteLen, strWords[0], strWords[1], strWords[2], strWords[3])
             if (patchCount == patchOffsets.size) {
                 patchOffsets = patchOffsets.copyOf(patchCount * 2)
                 patchLengths = patchLengths.copyOf(patchCount * 2)
@@ -231,8 +229,7 @@ object DexPatcher {
             patchLengths[patchCount] = byteLen
             patchCount++
         }
-        metaBuf.fill(0)
-        digestBuf.fill(0)
+        strWords.fill(0L)
 
         if (patchCount == 0) {
             return DexStringEncryptResult(dexBytes, 0, ByteArray(0))
@@ -271,11 +268,22 @@ object DexPatcher {
         )
     }
 
+    fun deriveStringStreamWords(key: ByteArray): LongArray {
+        val k = if (key.size >= 32) key else MessageDigest.getInstance("SHA-256").digest(key)
+        return longArrayOf(
+            readBeLong(k, 0),
+            readBeLong(k, 8),
+            readBeLong(k, 16),
+            readBeLong(k, 24),
+        )
+    }
+
     /**
-     * Symmetric high-bit stream transform matching DsProCoreLoader.unlockStringTable():
+     * Fast symmetric high-bit stream transform matching DsProCoreLoader.unlockStringTable():
      * every mask byte has bit 7 set (0x80..0xFF), so printable ASCII (0x20..0x7E) never
      * XORs to 0x00 and preserves MUTF-8 null termination.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun applyAsciiStreamXor(
         bytes: ByteArray,
         offset: Int,
@@ -285,27 +293,49 @@ object DexPatcher {
         metaBuf: ByteArray = ByteArray(6),
         block: ByteArray = ByteArray(32),
     ) {
-        metaBuf[0] = (offset ushr 24).toByte()
-        metaBuf[1] = (offset ushr 16).toByte()
-        metaBuf[2] = (offset ushr 8).toByte()
-        metaBuf[3] = offset.toByte()
-        metaBuf[4] = (length ushr 8).toByte()
-        metaBuf[5] = length.toByte()
-        sha256.reset()
-        sha256.update(key)
-        sha256.update(metaBuf)
-        sha256.digest(block, 0, block.size)
-        var bPos = 0
-        for (i in 0 until length) {
-            if (bPos >= block.size) {
-                sha256.reset()
-                sha256.update(block)
-                sha256.update(key)
-                sha256.digest(block, 0, block.size)
-                bPos = 0
+        val words = deriveStringStreamWords(key)
+        applyAsciiStreamXorWords(bytes, offset, length, words[0], words[1], words[2], words[3])
+        words.fill(0L)
+    }
+
+    fun applyAsciiStreamXorWords(
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        k0: Long,
+        k1: Long,
+        k2: Long,
+        k3: Long,
+    ) {
+        val c1 = 0x9E3779B97F4A7C15UL.toLong()
+        val c2 = 0xBF58476D1CE4E5B9UL.toLong()
+        val c3 = 0x94D049BB133111EBUL.toLong()
+
+        val metaMix = ((offset.toLong() and 0xFFFFFFFFL) shl 24) xor ((length.toLong() and 0xFFFFL) shl 8) xor 0xA5L
+        var s0 = k0 xor metaMix
+        var s1 = k1 xor (metaMix * c1)
+        var s2 = k2 xor (offset.toLong() * c2)
+        var s3 = k3 xor (length.toLong() * c3)
+
+        var i = 0
+        while (i < length) {
+            s0 += c1
+            var z = s0
+            s1 = java.lang.Long.rotateLeft(s1, 17) xor s2
+            z = z xor s1
+            s2 += s3
+            s3 = java.lang.Long.rotateLeft(s3, 45) xor z
+            z = (z xor (z ushr 30)) * c2
+            z = (z xor (z ushr 27)) * c3
+            z = z xor (z ushr 31)
+
+            val chunk = minOf(8, length - i)
+            for (b in 0 until chunk) {
+                val mask = (((z ushr (b * 8)) and 0x7FL).toInt()) or 0x80
+                val pos = offset + i + b
+                bytes[pos] = ((bytes[pos].toInt() and 0xFF) xor mask).toByte()
             }
-            val mask = (block[bPos++].toInt() and 0x7F) or 0x80
-            bytes[offset + i] = ((bytes[offset + i].toInt() and 0xFF) xor mask).toByte()
+            i += chunk
         }
     }
 
@@ -488,6 +518,21 @@ object DexPatcher {
                         }
                     }
                 }
+                op == 0x2a -> { // goto/32 (32-bit at pc+1..pc+2)
+                    if (pc + 2 < insnsSize) {
+                        val signedRel = (units[pc + 1].toInt() and 0xFFFF) or (units[pc + 2].toInt() shl 16)
+                        val target = pc + signedRel
+                        val hopped = resolveGotoChain(units, validStarts, payloadMask, target, pc)
+                        if (hopped != target && hopped != pc) {
+                            val newRel = hopped - pc
+                            units[pc + 1] = (newRel and 0xFFFF).toShort()
+                            units[pc + 2] = (newRel ushr 16).toShort()
+                            buf.putShort(insnsByteOff + (pc + 1) * 2, units[pc + 1])
+                            buf.putShort(insnsByteOff + (pc + 2) * 2, units[pc + 2])
+                            changed++
+                        }
+                    }
+                }
             }
             pc += width
         }
@@ -503,13 +548,14 @@ object DexPatcher {
         originPc: Int,
     ): Int {
         var cur = initialTarget
-        for (depth in 0 until 4) {
+        for (depth in 0 until 8) {
             if (cur !in units.indices || payloadMask[cur] || !validStarts[cur]) break
             val u = units[cur].toInt() and 0xFFFF
             val op = u and 0xFF
             val next = when (op) {
                 0x28 -> cur + (units[cur].toInt() shr 8)
                 0x29 -> if (cur + 1 < units.size) cur + units[cur + 1].toInt() else break
+                0x2a -> if (cur + 2 < units.size) cur + ((units[cur + 1].toInt() and 0xFFFF) or (units[cur + 2].toInt() shl 16)) else break
                 else -> break
             }
             if (next == cur || next == originPc || next == initialTarget || next !in units.indices) break
@@ -698,6 +744,107 @@ object DexPatcher {
             recomputeDexChecksums(out)
         }
         return out to patchedSlots
+    }
+
+    fun extractStatic32ByteArray(
+        dexBytes: ByteArray,
+        classDescriptor: String,
+        methodName: String,
+    ): ByteArray? {
+        if (!isValidDex(dexBytes)) return null
+        val buf = ByteBuffer.wrap(dexBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val stringIdsSize = buf.getInt(56)
+        val stringIdsOff = buf.getInt(60)
+        val typeIdsSize = buf.getInt(64)
+        val typeIdsOff = buf.getInt(68)
+        val methodIdsSize = buf.getInt(88)
+        val methodIdsOff = buf.getInt(92)
+        val classDefsSize = buf.getInt(96)
+        val classDefsOff = buf.getInt(100)
+        if (stringIdsSize <= 0 || stringIdsOff <= 0 ||
+            typeIdsSize <= 0 || typeIdsOff <= 0 ||
+            methodIdsSize <= 0 || methodIdsOff <= 0 ||
+            classDefsSize <= 0 || classDefsOff <= 0
+        ) {
+            return null
+        }
+
+        fun readString(strIdx: Int): String? {
+            if (strIdx !in 0 until stringIdsSize) return null
+            val itemOff = buf.getInt(stringIdsOff + strIdx * 4)
+            if (itemOff <= 0 || itemOff >= dexBytes.size) return null
+            var pos = readUleb128(dexBytes, itemOff, dexBytes.size).nextPos
+            val start = pos
+            while (pos < dexBytes.size && dexBytes[pos].toInt() != 0) {
+                pos++
+            }
+            if (pos >= dexBytes.size) return null
+            return String(dexBytes, start, pos - start, Charsets.UTF_8)
+        }
+
+        var targetClassDataOff = 0
+        for (i in 0 until classDefsSize) {
+            val itemOff = classDefsOff + i * 32
+            if (itemOff + 32 > dexBytes.size) break
+            val typeIdx = buf.getInt(itemOff)
+            if (typeIdx in 0 until typeIdsSize) {
+                val strIdx = buf.getInt(typeIdsOff + typeIdx * 4)
+                if (readString(strIdx) == classDescriptor) {
+                    targetClassDataOff = buf.getInt(itemOff + 24)
+                    break
+                }
+            }
+        }
+        if (targetClassDataOff <= 0 || targetClassDataOff >= dexBytes.size) return null
+
+        var pos = targetClassDataOff
+        val staticFields = readUleb128(dexBytes, pos).also { pos = it.nextPos }.value
+        val instanceFields = readUleb128(dexBytes, pos).also { pos = it.nextPos }.value
+        val directMethods = readUleb128(dexBytes, pos).also { pos = it.nextPos }.value
+        val virtualMethods = readUleb128(dexBytes, pos).also { pos = it.nextPos }.value
+
+        for (i in 0 until (staticFields + instanceFields)) {
+            pos = readUleb128(dexBytes, pos).nextPos
+            pos = readUleb128(dexBytes, pos).nextPos
+        }
+
+        val header = byteArrayOf(0x00, 0x03, 0x01, 0x00, 0x20, 0x00, 0x00, 0x00)
+        for (listSize in intArrayOf(directMethods, virtualMethods)) {
+            var methodIdx = 0
+            for (i in 0 until listSize) {
+                val diffRes = readUleb128(dexBytes, pos)
+                pos = diffRes.nextPos
+                methodIdx += diffRes.value
+                pos = readUleb128(dexBytes, pos).nextPos // access_flags
+                val codeOffRes = readUleb128(dexBytes, pos)
+                pos = codeOffRes.nextPos
+                val codeOff = codeOffRes.value
+
+                if (methodIdx in 0 until methodIdsSize && codeOff > 0 && codeOff + 16 <= dexBytes.size) {
+                    val nameStrIdx = buf.getInt(methodIdsOff + methodIdx * 8 + 4)
+                    if (readString(nameStrIdx) == methodName) {
+                        val insnsSize = buf.getInt(codeOff + 12)
+                        val insnsStart = codeOff + 16
+                        val insnsEnd = minOf(dexBytes.size, insnsStart + insnsSize * 2)
+                        var scan = insnsStart
+                        while (scan <= insnsEnd - 40) {
+                            var match = true
+                            for (h in 0 until 8) {
+                                if (dexBytes[scan + h] != header[h]) {
+                                    match = false
+                                    break
+                                }
+                            }
+                            if (match) {
+                                return dexBytes.copyOfRange(scan + 8, scan + 40)
+                            }
+                            scan += 2
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 
     fun polyStreamXor(

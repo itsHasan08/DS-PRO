@@ -65,16 +65,27 @@ object AxmlManifestPatcher {
     val CAPTURE_TOOL_PACKAGES: List<String> = listOf(
         "com.guoshi.httpcanary",
         "com.guoshi.httpcanary.premium",
+        "com.guoshi.httpcanary.pro",
+        "com.guoshi.httpcanary.mod",
+        "com.httpcanary.pro",
         "app.greyshirts.sslcapture",
+        "app.greyshirts.sslcapture.pro",
         "com.emanuelef.remote_capture",
+        "com.emanuelef.remote_capture.debug",
         "com.reqable.android",
+        "com.reqable.android.debug",
         "com.network.proxy",
+        "com.network.proxy.pin",
+        "tech.httptoolkit.android",
+        "tech.httptoolkit.android.v1",
         "com.minhui.networkcapture",
         "com.minhui.networkcapture.pro",
+        "com.huaban.networkcapture",
         "jp.co.taosoftware.android.packetcapture",
         "jp.co.taosoftware.android.packetcapturepro",
         "com.egorovandreyrm.pcapremote",
         "org.sandroproxy.drony",
+        "org.sandroproxy.proxy",
         "com.evbadroid.proxymon",
         "com.xk72.charles",
         "org.proxydroid",
@@ -552,6 +563,41 @@ object AxmlManifestPatcher {
         return result
     }
 
+    fun inspectIntentQueriesForTest(axmlBytes: ByteArray): Set<String> {
+        val doc = parse(axmlBytes)
+        val result = linkedSetOf<String>()
+        var inQueries = false
+        var inIntent = false
+        var depth = 0
+        for (chunk in doc.chunks) {
+            when (chunk) {
+                is XmlChunk.StartElement -> {
+                    val tag = doc.strings.getOrNull(chunk.nameIdx)
+                    if (depth == 1 && tag == "queries") {
+                        inQueries = true
+                    } else if (inQueries && depth == 2 && tag == "intent") {
+                        inIntent = true
+                    } else if (inQueries && inIntent && depth == 3 && tag == "action") {
+                        val act = getAttrStringByNameOrResId(doc, chunk, "name", ATTR_NAME)
+                        if (act.isNotBlank()) result += act
+                    }
+                    depth++
+                }
+                is XmlChunk.EndElement -> {
+                    depth = (depth - 1).coerceAtLeast(0)
+                    val tag = doc.strings.getOrNull(chunk.nameIdx)
+                    if (depth == 2 && tag == "intent") {
+                        inIntent = false
+                    } else if (depth == 1 && tag == "queries") {
+                        inQueries = false
+                    }
+                }
+                else -> Unit
+            }
+        }
+        return result
+    }
+
     fun inspectForTest(axmlBytes: ByteArray): Triple<Boolean?, Boolean?, Boolean> {
         val doc = parse(axmlBytes)
         val app = doc.chunks.filterIsInstance<XmlChunk.StartElement>()
@@ -720,22 +766,28 @@ object AxmlManifestPatcher {
         doc = doc,
         appElem = appElem,
         targetPackages = CAPTURE_TOOL_PACKAGES,
+        intentActions = listOf("android.net.VpnService"),
     )
 
     private fun ensureQueriesPackages(
         doc: ParsedAxml,
         appElem: XmlChunk.StartElement,
         targetPackages: List<String>,
+        intentActions: List<String> = emptyList(),
     ): Boolean {
         val nameAttrIdx = doc.ensureResourceAttrString("name", ATTR_NAME)
         val androidNsIdx = ensureAndroidNsIndex(doc)
         val queriesTagIdx = doc.ensurePlainString("queries")
         val packageTagIdx = doc.ensurePlainString("package")
+        val intentTagIdx = if (intentActions.isNotEmpty()) doc.ensurePlainString("intent") else -1
+        val actionTagIdx = if (intentActions.isNotEmpty()) doc.ensurePlainString("action") else -1
 
         var existingQueriesIdx = -1
         val existingPackages = hashSetOf<String>()
+        val existingActions = hashSetOf<String>()
         var depth = 0
         var insideQueries = false
+        var insideIntent = false
         for (idx in doc.chunks.indices) {
             when (val chunk = doc.chunks[idx]) {
                 is XmlChunk.StartElement -> {
@@ -748,12 +800,22 @@ object AxmlManifestPatcher {
                         if (pkgName.isNotEmpty()) {
                             existingPackages += pkgName
                         }
+                    } else if (insideQueries && depth == 2 && tag == "intent") {
+                        insideIntent = true
+                    } else if (insideQueries && insideIntent && depth == 3 && tag == "action") {
+                        val actionName = getAttrStringByNameOrResId(doc, chunk, "name", ATTR_NAME)
+                        if (actionName.isNotEmpty()) {
+                            existingActions += actionName
+                        }
                     }
                     depth++
                 }
                 is XmlChunk.EndElement -> {
                     depth = (depth - 1).coerceAtLeast(0)
-                    if (depth == 1 && doc.strings.getOrNull(chunk.nameIdx) == "queries") {
+                    val tag = doc.strings.getOrNull(chunk.nameIdx)
+                    if (depth == 2 && tag == "intent") {
+                        insideIntent = false
+                    } else if (depth == 1 && tag == "queries") {
                         insideQueries = false
                     }
                 }
@@ -762,17 +824,18 @@ object AxmlManifestPatcher {
         }
 
         val missingPackages = targetPackages.filter { it !in existingPackages }
-        if (missingPackages.isEmpty()) {
+        val missingActions = intentActions.filter { it !in existingActions }
+        if (missingPackages.isEmpty() && missingActions.isEmpty()) {
             return true
         }
 
         val lineRef = (doc.chunks.getOrNull(existingQueriesIdx) as? XmlChunk.StartElement)?.lineNumber
             ?: appElem.lineNumber
 
-        val packageChunks = mutableListOf<XmlChunk>()
+        val addedChunks = mutableListOf<XmlChunk>()
         for (pkg in missingPackages) {
             val pkgValIdx = doc.ensurePlainString(pkg)
-            packageChunks += XmlChunk.StartElement(
+            addedChunks += XmlChunk.StartElement(
                 lineNumber = lineRef,
                 commentIdx = -1,
                 nsIdx = -1,
@@ -794,7 +857,7 @@ object AxmlManifestPatcher {
                     ),
                 ),
             )
-            packageChunks += XmlChunk.EndElement(
+            addedChunks += XmlChunk.EndElement(
                 lineNumber = lineRef,
                 commentIdx = -1,
                 nsIdx = -1,
@@ -802,8 +865,58 @@ object AxmlManifestPatcher {
             )
         }
 
+        for (action in missingActions) {
+            val actValIdx = doc.ensurePlainString(action)
+            addedChunks += XmlChunk.StartElement(
+                lineNumber = lineRef,
+                commentIdx = -1,
+                nsIdx = -1,
+                nameIdx = intentTagIdx,
+                attrStart = 20,
+                attrSize = 20,
+                idIndex = 0,
+                classIndex = 0,
+                styleIndex = 0,
+                attributes = mutableListOf(),
+            )
+            addedChunks += XmlChunk.StartElement(
+                lineNumber = lineRef,
+                commentIdx = -1,
+                nsIdx = -1,
+                nameIdx = actionTagIdx,
+                attrStart = 20,
+                attrSize = 20,
+                idIndex = 0,
+                classIndex = 0,
+                styleIndex = 0,
+                attributes = mutableListOf(
+                    AxmlAttribute(
+                        nsIdx = androidNsIdx,
+                        nameIdx = nameAttrIdx,
+                        rawValueIdx = actValIdx,
+                        valueSize = 8,
+                        res0 = 0,
+                        dataType = TYPE_STRING,
+                        data = actValIdx,
+                    ),
+                ),
+            )
+            addedChunks += XmlChunk.EndElement(
+                lineNumber = lineRef,
+                commentIdx = -1,
+                nsIdx = -1,
+                nameIdx = actionTagIdx,
+            )
+            addedChunks += XmlChunk.EndElement(
+                lineNumber = lineRef,
+                commentIdx = -1,
+                nsIdx = -1,
+                nameIdx = intentTagIdx,
+            )
+        }
+
         if (existingQueriesIdx >= 0) {
-            doc.chunks.addAll(existingQueriesIdx + 1, packageChunks)
+            doc.chunks.addAll(existingQueriesIdx + 1, addedChunks)
         } else {
             val queriesStart = XmlChunk.StartElement(
                 lineNumber = lineRef,
@@ -825,7 +938,7 @@ object AxmlManifestPatcher {
             )
             val currentAppIdx = doc.chunks.indexOf(appElem).coerceAtLeast(1)
             val block = mutableListOf<XmlChunk>(queriesStart)
-            block.addAll(packageChunks)
+            block.addAll(addedChunks)
             block.add(queriesEnd)
             doc.chunks.addAll(currentAppIdx, block)
         }
