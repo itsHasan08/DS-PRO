@@ -273,6 +273,7 @@ object ArscSecretShield {
         val styleCount: Int,
         val flags: Int,
         val strings: MutableList<String>,
+        val rawEntries: List<ByteArray>,
         val styleOffsetsBytes: ByteArray,
         val stylesDataBytes: ByteArray,
     )
@@ -290,7 +291,11 @@ object ArscSecretShield {
             pkgCount >= 1
     }
 
-    fun redactSensitiveStrings(arscBytes: ByteArray): ArscRedactResult {
+    fun redactSensitiveStrings(
+        arscBytes: ByteArray,
+        protectedResourceIds: Set<Int> = emptySet(),
+        protectedPathsOut: MutableSet<String>? = null,
+    ): ArscRedactResult {
         if (!isValidArsc(arscBytes)) {
             return ArscRedactResult(arscBytes, 0, emptyList())
         }
@@ -302,20 +307,40 @@ object ArscSecretShield {
             ?: return ArscRedactResult(arscBytes, 0, emptyList())
 
         val keyMap = HashMap<Int, LinkedHashSet<String>>()
+        val protectedStringIndices = HashSet<Int>()
         var chunkOff = globalPool.startOffset + globalPool.chunkSize
         while (chunkOff + 8 <= tableSize) {
             val chunkType = buf.getShort(chunkOff).toInt() and 0xFFFF
             val chunkSize = buf.getInt(chunkOff + 4)
             if (chunkSize < 8 || chunkOff + chunkSize > tableSize) break
             if (chunkType == RES_TABLE_PACKAGE_TYPE) {
-                collectPackageStringKeys(arscBytes, buf, chunkOff, chunkOff + chunkSize, keyMap)
+                collectPackageStringKeys(
+                    bytes = arscBytes,
+                    buf = buf,
+                    pkgStart = chunkOff,
+                    pkgEnd = chunkOff + chunkSize,
+                    keyMap = keyMap,
+                    protectedResourceIds = protectedResourceIds,
+                    protectedStringIndices = protectedStringIndices,
+                )
             }
             chunkOff += chunkSize
         }
 
+        if (protectedPathsOut != null && protectedStringIndices.isNotEmpty()) {
+            for (strIdx in protectedStringIndices) {
+                val pathVal = globalPool.strings.getOrNull(strIdx)?.lowercase() ?: continue
+                if (pathVal.startsWith("res/") || pathVal.startsWith("r/")) {
+                    protectedPathsOut.add(pathVal)
+                }
+            }
+        }
+
         val redactedKeys = LinkedHashSet<String>()
+        val modifiedIndices = HashSet<Int>()
         var redactedCount = 0
         for (idx in 0 until globalPool.strings.size) {
+            if (idx in protectedStringIndices) continue
             val value = globalPool.strings[idx]
             val keys = keyMap[idx] ?: emptySet()
             if (shouldRedact(value, keys)) {
@@ -324,6 +349,7 @@ object ArscSecretShield {
                 } else {
                     "_"
                 }
+                modifiedIndices.add(idx)
                 redactedCount++
                 keys.forEach { redactedKeys += it }
             }
@@ -333,7 +359,7 @@ object ArscSecretShield {
             return ArscRedactResult(arscBytes, 0, emptyList())
         }
 
-        val newPoolBytes = encodeStringPool(globalPool)
+        val newPoolBytes = encodeStringPool(globalPool, modifiedIndices)
         val tailStart = globalPool.startOffset + globalPool.chunkSize
         val tailLen = tableSize - tailStart
         val trailingLen = arscBytes.size - tableSize
@@ -376,10 +402,14 @@ object ArscSecretShield {
         if (isResourceFilePath(trimmed)) return false
         if (isHarmlessSchemaUrl(trimmed)) return false
 
-        // Never break launcher/display app_name even if shared in string pool
-        if (keyNames.any {
-                it.equals("app_name", ignoreCase = true) ||
-                    it.equals("application_name", ignoreCase = true)
+        // Never break launcher/display app_name or notification channel labels unless value itself is a hard secret
+        if (keyNames.isNotEmpty() && keyNames.all { raw ->
+                val lower = raw.lowercase()
+                lower == "app_name" ||
+                    lower == "application_name" ||
+                    lower.contains("notification_channel") ||
+                    lower.contains("channel_name") ||
+                    lower.startsWith("fcm_fallback_")
             } && !matchesHardSecretValue(trimmed)
         ) {
             return false
@@ -393,18 +423,34 @@ object ArscSecretShield {
             return false
         }
 
-        val hasSensitiveKey = keyNames.any { rawKey ->
+        val hasExactFirebaseKey = keyNames.any { FIREBASE_EXACT_KEYS.contains(it.lowercase()) }
+        val hasSensitiveSubstring = keyNames.any { rawKey ->
             val key = rawKey.lowercase()
-            FIREBASE_EXACT_KEYS.contains(key) || SECRET_KEY_SUBSTRINGS.any { sub -> key.contains(sub) }
+            SECRET_KEY_SUBSTRINGS.any { sub -> key.contains(sub) }
         }
-        if (hasSensitiveKey) {
+        if (hasExactFirebaseKey || hasSensitiveSubstring) {
             if (trimmed.equals("true", ignoreCase = true) || trimmed.equals("false", ignoreCase = true)) {
+                return false
+            }
+            if (!hasExactFirebaseKey && looksLikeHumanUiText(trimmed)) {
                 return false
             }
             return true
         }
 
         return false
+    }
+
+    private fun looksLikeHumanUiText(trimmed: String): Boolean {
+        if (!trimmed.contains(' ')) return false
+        if (trimmed.contains("://") || trimmed.contains("eyJ") || trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            return false
+        }
+        if (trimmed.endsWith("?") || trimmed.endsWith(".") || trimmed.endsWith("!") || trimmed.endsWith(":")) {
+            return true
+        }
+        val words = trimmed.split(' ').filter { it.isNotEmpty() }
+        return words.size >= 3 && words.none { it.contains('=') || it.length >= 32 }
     }
 
     private fun isResourceFilePath(value: String): Boolean {
@@ -458,9 +504,12 @@ object ArscSecretShield {
         pkgStart: Int,
         pkgEnd: Int,
         keyMap: HashMap<Int, LinkedHashSet<String>>,
+        protectedResourceIds: Set<Int>,
+        protectedStringIndices: MutableSet<Int>,
     ) {
         val pkgHeaderSize = buf.getShort(pkgStart + 2).toInt() and 0xFFFF
         if (pkgHeaderSize < 284 || pkgStart + pkgHeaderSize > pkgEnd) return
+        val pkgId = buf.getInt(pkgStart + 8)
 
         val keyStringsRel = buf.getInt(pkgStart + 276)
         if (keyStringsRel <= 0 || pkgStart + keyStringsRel + 28 > pkgEnd) return
@@ -475,6 +524,7 @@ object ArscSecretShield {
 
             if (subType == RES_TABLE_TYPE_TYPE && subHeaderSize >= 20 && subOff + 20 <= pkgEnd) {
                 val subEnd = subOff + subSize
+                val typeId = bytes[subOff + 8].toInt() and 0xFF
                 val typeFlags = bytes[subOff + 9].toInt() and 0xFF
                 val entryCount = buf.getInt(subOff + 12)
                 val entriesStart = buf.getInt(subOff + 16)
@@ -484,26 +534,33 @@ object ArscSecretShield {
                     val isSparse = (typeFlags and TYPE_FLAG_SPARSE) != 0
                     val isOffset16 = (typeFlags and TYPE_FLAG_OFFSET16) != 0
                     for (i in 0 until entryCount) {
+                        val entryIndex: Int
                         val relOffset: Int
                         if (isSparse) {
                             val pairPos = offsetsBase + i * 4
                             if (pairPos + 4 > dataBase) break
+                            entryIndex = buf.getShort(pairPos).toInt() and 0xFFFF
                             val rawOff16 = buf.getShort(pairPos + 2).toInt() and 0xFFFF
                             if (rawOff16 == 0xFFFF) continue
                             relOffset = rawOff16 * 4
                         } else if (isOffset16) {
                             val offPos = offsetsBase + i * 2
                             if (offPos + 2 > dataBase) break
+                            entryIndex = i
                             val rawOff16 = buf.getShort(offPos).toInt() and 0xFFFF
                             if (rawOff16 == 0xFFFF) continue
                             relOffset = rawOff16 * 4
                         } else {
                             val offPos = offsetsBase + i * 4
                             if (offPos + 4 > dataBase) break
+                            entryIndex = i
                             val rawOff32 = buf.getInt(offPos)
                             if (rawOff32 == -1) continue
                             relOffset = rawOff32
                         }
+
+                        val resId = (pkgId shl 24) or (typeId shl 16) or (entryIndex and 0xFFFF)
+                        val isProtectedRes = resId in protectedResourceIds
 
                         val entryPos = dataBase + relOffset
                         if (entryPos < dataBase || entryPos + 8 > subEnd) continue
@@ -515,17 +572,19 @@ object ArscSecretShield {
                             val dataType = (entryFlags ushr 8) and 0xFF
                             if (dataType == TYPE_STRING) {
                                 val strIdx = buf.getInt(entryPos + 4)
-                                val keyName = keyPool.strings.getOrNull(sizeOrKey)
-                                if (!keyName.isNullOrEmpty() && strIdx >= 0) {
-                                    keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                if (strIdx >= 0) {
+                                    if (isProtectedRes) protectedStringIndices.add(strIdx)
+                                    val keyName = keyPool.strings.getOrNull(sizeOrKey)
+                                    if (!keyName.isNullOrEmpty()) {
+                                        keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                    }
                                 }
                             }
                         } else if ((entryFlags and ENTRY_FLAG_COMPLEX) != 0) {
                             val entrySize = sizeOrKey
                             if (entrySize < 16 || entryPos + entrySize > subEnd) continue
                             val keyIdx = buf.getInt(entryPos + 4)
-                            val keyName = keyPool.strings.getOrNull(keyIdx) ?: continue
-                            if (keyName.isEmpty()) continue
+                            val keyName = keyPool.strings.getOrNull(keyIdx).orEmpty()
                             val itemCount = buf.getInt(entryPos + 12).coerceIn(0, 4096)
                             var itemPos = entryPos + entrySize
                             for (m in 0 until itemCount) {
@@ -534,7 +593,10 @@ object ArscSecretShield {
                                 if (dataType == TYPE_STRING) {
                                     val strIdx = buf.getInt(itemPos + 8)
                                     if (strIdx >= 0) {
-                                        keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                        if (isProtectedRes) protectedStringIndices.add(strIdx)
+                                        if (keyName.isNotEmpty()) {
+                                            keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                        }
                                     }
                                 }
                                 itemPos += 12
@@ -547,9 +609,12 @@ object ArscSecretShield {
                             val dataType = bytes[valPos + 3].toInt() and 0xFF
                             if (dataType == TYPE_STRING) {
                                 val strIdx = buf.getInt(valPos + 4)
-                                val keyName = keyPool.strings.getOrNull(keyIdx)
-                                if (!keyName.isNullOrEmpty() && strIdx >= 0) {
-                                    keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                if (strIdx >= 0) {
+                                    if (isProtectedRes) protectedStringIndices.add(strIdx)
+                                    val keyName = keyPool.strings.getOrNull(keyIdx)
+                                    if (!keyName.isNullOrEmpty()) {
+                                        keyMap.getOrPut(strIdx) { LinkedHashSet(2) }.add(keyName)
+                                    }
                                 }
                             }
                         }
@@ -588,11 +653,13 @@ object ArscSecretShield {
         val strDataBase = poolOff + stringsStart
         val chunkEnd = poolOff + chunkSize
         val strings = ArrayList<String>(stringCount)
+        val rawEntries = ArrayList<ByteArray>(stringCount)
         for (i in 0 until stringCount) {
             val rel = buf.getInt(poolOff + headerSize + i * 4)
             val sPos = strDataBase + rel
             if (sPos < strDataBase || sPos >= chunkEnd) {
                 strings += ""
+                rawEntries += ByteArray(0)
                 continue
             }
             if (isUtf8) {
@@ -602,10 +669,28 @@ object ArscSecretShield {
                 val (u8Len, textPos) = readLen8(bytes, p, chunkEnd)
                 val safeLen = u8Len.coerceIn(0, chunkEnd - textPos)
                 strings += String(bytes, textPos, safeLen, Charsets.UTF_8)
+                val nulEnd = if (textPos + safeLen < chunkEnd && bytes[textPos + safeLen] == 0.toByte()) {
+                    textPos + safeLen + 1
+                } else {
+                    textPos + safeLen
+                }
+                rawEntries += if (nulEnd > textPos + safeLen) {
+                    bytes.copyOfRange(sPos, nulEnd)
+                } else {
+                    ByteArray(0)
+                }
             } else {
                 val (u16Len, textPos) = readLen16(bytes, buf, sPos, chunkEnd)
                 val safeBytes = (u16Len * 2).coerceIn(0, chunkEnd - textPos)
                 strings += String(bytes, textPos, safeBytes, Charsets.UTF_16LE)
+                val hasNul = textPos + safeBytes + 2 <= chunkEnd &&
+                    bytes[textPos + safeBytes] == 0.toByte() &&
+                    bytes[textPos + safeBytes + 1] == 0.toByte()
+                rawEntries += if (hasNul) {
+                    bytes.copyOfRange(sPos, textPos + safeBytes + 2)
+                } else {
+                    ByteArray(0)
+                }
             }
         }
 
@@ -629,18 +714,26 @@ object ArscSecretShield {
             styleCount = styleCount,
             flags = flags,
             strings = strings,
+            rawEntries = rawEntries,
             styleOffsetsBytes = styleOffsetsBytes,
             stylesDataBytes = stylesDataBytes,
         )
     }
 
-    private fun encodeStringPool(pool: ParsedStringPool): ByteArray {
+    private fun encodeStringPool(
+        pool: ParsedStringPool,
+        modifiedIndices: Set<Int>,
+    ): ByteArray {
         val isUtf8 = (pool.flags and UTF8_FLAG) != 0
         val strOffsets = IntArray(pool.strings.size)
         val dataOut = ByteArrayOutputStream(maxOf(1024, pool.chunkSize))
 
         for (i in pool.strings.indices) {
             strOffsets[i] = dataOut.size()
+            if (i !in modifiedIndices && i < pool.rawEntries.size && pool.rawEntries[i].isNotEmpty()) {
+                dataOut.write(pool.rawEntries[i])
+                continue
+            }
             val s = pool.strings[i]
             if (isUtf8) {
                 writeLen8(dataOut, s.length)

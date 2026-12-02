@@ -648,10 +648,11 @@ private val INFO_ANTI_SCREENSHOT = ProtectionFeatureInfo(
 private val INFO_ANTI_TAMPERING = ProtectionFeatureInfo(
     id = "anti_tampering",
     title = "Modified Guard",
-    fullName = "Anti-Tampering, Anti-Capture & APK Guard",
-    summary = "Prevents APK modification and blocks HttpCanary, Packet Capture, proxy sniffers, and SSL MITM interception.",
+    fullName = "Anti-Tampering, Secret Vault & Capture Guard",
+    summary = "Prevents APK modification, seals exposed Firebase/API/URL/config data, and blocks HttpCanary, Packet Capture, and SSL MITM interception.",
     protections = listOf(
         "Detects any change to app code, layouts, or internal files",
+        "Seals Firebase, API keys, endpoints, res/xml configs, .env/JS configs, and .version/.properties leaks",
         "Blocks HttpCanary, Packet Capture, PCAPdroid, Reqable, VPN sniffers, proxies, and MITM certificates",
         "Terminates the app immediately with zero network leak if traffic or data capture is detected",
     ),

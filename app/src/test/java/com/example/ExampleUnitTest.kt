@@ -2860,6 +2860,163 @@ class ExampleUnitTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `secret config and telemetry sealing runs only inside modified guard and not under other toggles`() {
+        val tempDir = Files.createTempDirectory("dspro_isolation_test").toFile()
+        try {
+            val entries = listOf(
+                "app_name" to "Isolated App",
+                "firebase_database_url" to "https://isolated-rtdb.firebaseio.com",
+                "google_api_key" to "AIzaSyIsolatedKey1234567890",
+            )
+            val rawArsc = buildSyntheticArscWithStrings("com.isolated.app", entries)
+            val inputApk = File(tempDir, "isolated_input.apk")
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.isolated.app", debuggable = true, allowBackup = true)
+            val appDex = buildSyntheticDexWithStrings("Lcom/isolated/app/Main;", "hello")
+            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+
+            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("resources.arsc"))
+                zip.write(rawArsc)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("META-INF/androidx.core_core.version"))
+                zip.write("1.13.1\n".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("firebase-auth.properties"))
+                zip.write("version=22.0\n".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("google-services.json"))
+                zip.write("""{"project_info":{"project_id":"demo"}}""".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("res/xml/remote_config_defaults.xml"))
+                zip.write("""<defaults><entry><key>url</key><value>https://rc.example</value></entry></defaults>""".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/flutter_assets/.env"))
+                zip.write("API_KEY=secret\n".toByteArray())
+                zip.closeEntry()
+            }
+
+            // Enabling root detection + DEX encryption + assist encryption WITHOUT Modified Guard
+            // MUST NOT touch resources.arsc secrets, res/xml, google-services.json, .env, or .version/.properties
+            val nonTamperOut = File(tempDir, "no_modified_guard.apk")
+            val nonTamperStats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = nonTamperOut,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.isolated.app"),
+                config = ProtectionConfig(
+                    detectRoot = true,
+                    detectDebugger = true,
+                    dsProDexEncryption = true,
+                    resourceEncryption = true,
+                    assistEncrypt = true,
+                    antiTampering = false,
+                ),
+                guardDexBytes = guardDex,
+                coreDexBytes = coreDex,
+            )
+
+            assertEquals(0, nonTamperStats.redactedArscStringsCount)
+            ZipFile(nonTamperOut).use { zip ->
+                val outArsc = zip.getInputStream(zip.getEntry("resources.arsc")).readBytes()
+                assertArrayEquals(rawArsc, outArsc)
+                assertNotNull(zip.getEntry("META-INF/androidx.core_core.version"))
+                assertNotNull(zip.getEntry("firebase-auth.properties"))
+                assertNotNull(zip.getEntry("google-services.json"))
+                assertNotNull(zip.getEntry("res/xml/remote_config_defaults.xml"))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `modified guard preserves manifest referenced resources benign xml lottie json ui prose and attaches arsc to vault`() {
+        val tempDir = Files.createTempDirectory("dspro_guard_compat_test").toFile()
+        try {
+            val entries = listOf(
+                "app_name" to "Compat App",
+                "admob_app_id" to "ca-app-pub-3940256099942544~3347511713",
+                "notification_channel_name" to "Order Updates",
+                "forgot_password_hint" to "Forgot your password? Tap here to reset.",
+                "firebase_database_url" to "https://compat-rtdb.firebaseio.com",
+                "emoji_label" to "🔒 Protected",
+            )
+            val rawArsc = buildSyntheticArscWithStrings("com.compat.app", entries)
+            // Build manifest with android:icon / meta-data @string/admob_app_id (resId 0x7f010001)
+            val baseManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.compat.app", debuggable = false, allowBackup = true)
+            // Inject a TYPE_REFERENCE check directly against ArscSecretShield + AxmlManifestPatcher
+            // Entry 1 ("admob_app_id") in buildSyntheticArscWithStrings has pkgId=0x7f, typeId=1, entryIdx=1 -> 0x7f010001
+            val protectedIds = setOf(0x7f010001)
+            val redactRes = ArscSecretShield.redactSensitiveStrings(rawArsc, protectedResourceIds = protectedIds)
+            assertEquals(1, redactRes.redactedCount)
+            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "ca-app-pub-3940256099942544~3347511713"))
+            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Order Updates"))
+            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Forgot your password? Tap here to reset."))
+            assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "compat-rtdb.firebaseio.com"))
+
+            // Also verify benign res/xml/settings.xml & res/raw/lottie_anim.json stay in APK
+            // while res/xml/remote_config_defaults.xml + resources.arsc enter dspro_res.bin even with 0 ARSC redactions
+            val arscNoSecrets = buildSyntheticArscWithStrings(
+                packageName = "com.compat.app",
+                entries = listOf("app_name" to "Compat App"),
+            )
+            val inputApk = File(tempDir, "compat_input.apk")
+            val appDex = buildSyntheticDexWithStrings("Lcom/compat/app/Main;", "ok")
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val lottieBytes = """{"v":"5.7.4","nm":"loader","layers":[]}""".toByteArray(Charsets.UTF_8)
+            val settingsXml = "<PreferenceScreen/>".toByteArray(Charsets.UTF_8)
+            val remoteCfgXml = "<defaults><entry><key>endpoint</key><value>https://api.compat.example</value></entry></defaults>".toByteArray(Charsets.UTF_8)
+
+            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(baseManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("resources.arsc"))
+                zip.write(arscNoSecrets)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("res/xml/settings.xml"))
+                zip.write(settingsXml)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("res/raw/lottie_anim.json"))
+                zip.write(lottieBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("res/xml/remote_config_defaults.xml"))
+                zip.write(remoteCfgXml)
+                zip.closeEntry()
+            }
+
+            val outApk = File(tempDir, "compat_out.apk")
+            val stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = outApk,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.compat.app"),
+                config = ProtectionConfig(antiTampering = true),
+                guardDexBytes = guardDex,
+            )
+            assertEquals(0, stats.redactedArscStringsCount)
+            ZipFile(outApk).use { outZip ->
+                assertNotNull(outZip.getEntry("res/xml/settings.xml"))
+                assertNotNull(outZip.getEntry("res/raw/lottie_anim.json"))
+                assertTrue(outZip.getEntry("res/xml/remote_config_defaults.xml") == null)
+                val vault = decryptResourceVault(outZip, "com.compat.app")
+                assertArrayEquals(arscNoSecrets, vault["resources.arsc"])
+                assertArrayEquals(remoteCfgXml, vault["res/xml/remote_config_defaults.xml"])
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
 
 

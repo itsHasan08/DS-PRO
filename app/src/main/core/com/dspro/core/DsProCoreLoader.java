@@ -366,51 +366,58 @@ final class DsProCoreLoader {
             plainZip = cipher.doFinal(blob, 28, blob.length - 28);
             polyStreamXor(plainZip, key, mixSeed, iv, 0x31);
 
-            File cacheDir = context.getCodeCacheDir();
-            if (cacheDir == null) {
-                cacheDir = context.getCacheDir();
-            }
-            if (cacheDir != null && !cacheDir.exists()) {
-                cacheDir.mkdirs();
-            }
+            try {
+                File cacheDir = context.getCodeCacheDir();
+                if (cacheDir == null) {
+                    cacheDir = context.getCacheDir();
+                }
+                if (cacheDir != null && !cacheDir.exists()) {
+                    cacheDir.mkdirs();
+                }
 
-            if (Build.VERSION.SDK_INT >= 30) {
-                File tmp = File.createTempFile(/*O*/".dspro_rv_"/*O*/, ".apk", cacheDir);
-                ParcelFileDescriptor pfd = null;
-                try {
-                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                boolean mountedApi30 = false;
+                if (Build.VERSION.SDK_INT >= 30) {
+                    File tmp = File.createTempFile(/*O*/".dspro_rv_"/*O*/, ".apk", cacheDir);
+                    ParcelFileDescriptor pfd = null;
+                    try {
+                        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                            fos.write(plainZip);
+                            fos.flush();
+                        }
+                        pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
+                        ResourcesLoader loader = new ResourcesLoader();
+                        loader.addProvider(ResourcesProvider.loadFromApk(pfd));
+                        cachedResourcesLoader = loader;
+                        mountedApi30 = true;
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (pfd != null) {
+                            try {
+                                pfd.close();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        tmp.delete();
+                    }
+                }
+                if (!mountedApi30) {
+                    File vaultFile = new File(cacheDir, /*O*/".dspro_rv_"/*O*/ + Integer.toHexString(apkPath.hashCode()) + ".apk");
+                    if (vaultFile.exists()) {
+                        vaultFile.setWritable(true);
+                        vaultFile.delete();
+                    }
+                    try (FileOutputStream fos = new FileOutputStream(vaultFile)) {
                         fos.write(plainZip);
                         fos.flush();
                     }
-                    pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
-                    ResourcesLoader loader = new ResourcesLoader();
-                    loader.addProvider(ResourcesProvider.loadFromApk(pfd));
-                    cachedResourcesLoader = loader;
-                } finally {
-                    if (pfd != null) {
-                        try {
-                            pfd.close();
-                        } catch (Throwable ignored) {
-                        }
-                    }
-                    tmp.delete();
+                    vaultFile.setReadOnly();
+                    vaultFile.deleteOnExit();
+                    cachedLegacyAssetPath = vaultFile.getAbsolutePath();
                 }
-            } else {
-                File vaultFile = new File(cacheDir, /*O*/".dspro_rv_"/*O*/ + Integer.toHexString(apkPath.hashCode()) + ".apk");
-                if (vaultFile.exists()) {
-                    vaultFile.setWritable(true);
-                    vaultFile.delete();
-                }
-                try (FileOutputStream fos = new FileOutputStream(vaultFile)) {
-                    fos.write(plainZip);
-                    fos.flush();
-                }
-                vaultFile.setReadOnly();
-                vaultFile.deleteOnExit();
-                cachedLegacyAssetPath = vaultFile.getAbsolutePath();
+                resourcesMounted = true;
+                attachResourcesIfMounted(context);
+            } catch (Throwable ignored) {
             }
-            resourcesMounted = true;
-            attachResourcesIfMounted(context);
         } catch (SecurityException se) {
             throw se;
         } catch (Throwable t) {

@@ -51,6 +51,7 @@ object AxmlManifestPatcher {
     private const val RES_XML_CDATA_TYPE = 0x0104
 
     private const val UTF8_FLAG = 0x00000100
+    private const val TYPE_REFERENCE = 0x01
     private const val TYPE_STRING = 0x03
     private const val TYPE_INT_DEC = 0x10
     private const val TYPE_INT_BOOLEAN = 0x12
@@ -243,6 +244,23 @@ object AxmlManifestPatcher {
 
     fun resolvePackageName(axmlBytes: ByteArray): String {
         return runCatching { resolvePackageName(parse(axmlBytes)) }.getOrDefault("")
+    }
+
+    fun collectReferencedResourceIds(axmlBytes: ByteArray): Set<Int> {
+        return runCatching {
+            val doc = parse(axmlBytes)
+            val ids = LinkedHashSet<Int>()
+            for (chunk in doc.chunks) {
+                if (chunk is XmlChunk.StartElement) {
+                    for (attr in chunk.attributes) {
+                        if (attr.dataType == TYPE_REFERENCE && attr.data != 0 && attr.data != -1) {
+                            ids.add(attr.data)
+                        }
+                    }
+                }
+            }
+            ids
+        }.getOrDefault(emptySet())
     }
 
     fun inspectSecuritySummary(axmlBytes: ByteArray): AxmlSecuritySummary? {
