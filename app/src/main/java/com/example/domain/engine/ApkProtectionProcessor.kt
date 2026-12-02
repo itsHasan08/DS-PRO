@@ -169,21 +169,22 @@ class ApkProtectionProcessor(
             )
         }
 
-        if (config.disableDebuggable || config.requiresGuardDex || config.requiresCoreDexContainer || stats.protectionIdentifierEmbedded) {
+        if (config.disableDebuggable || config.requiresGuardDex || config.requiresCoreDexContainer) {
             val manifestActions = buildList {
-                if (stats.coreProtectionInjected) add("DS PRO ComponentFactory + Application")
+                if (stats.coreProtectionInjected) add("Stealth ComponentFactory + Application")
                 if (stats.debuggableDisabled) add("Block Debug (debuggable=false)")
-                if (stats.guardProviderInjected) add("<provider> DsProGuardProvider")
+                if (stats.guardProviderInjected) add("<provider> Stealth Guard")
                 if (stats.playQueriesInjected) add("<queries> Play Store/GMS")
                 if (stats.captureQueriesInjected) add("<queries> Anti-Capture")
-                if (stats.protectionIdentifierEmbedded) add("Identifier: ${AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE}")
             }
-            steps += ProtectionStepResult(
-                id = "manifest",
-                title = "Binary Manifest Patched",
-                status = StepStatus.SUCCESS,
-                detail = manifestActions.joinToString(", "),
-            )
+            if (manifestActions.isNotEmpty()) {
+                steps += ProtectionStepResult(
+                    id = "manifest",
+                    title = "Binary Manifest Patched",
+                    status = StepStatus.SUCCESS,
+                    detail = manifestActions.joinToString(", "),
+                )
+            }
         }
 
         if (config.requiresRuntimeGuard) {
@@ -310,6 +311,90 @@ class ApkProtectionProcessor(
         fun coreContainerAssetPath(packageName: String): String = CORE_CONTAINER_ASSET
 
         fun resourceVaultAssetPath(packageName: String): String = RESOURCE_VAULT_ASSET
+
+        private data class StealthIdentity(
+            val guardProviderClass: String,
+            val guardProviderDescriptor: String,
+            val guardAuthority: String,
+            val coreAppClass: String,
+            val coreFactoryClass: String,
+            val coreLoaderClass: String,
+            val guardReplacements: Map<String, String>,
+            val coreReplacements: Map<String, String>,
+        )
+
+        private fun randLowerNoDspro(rng: SecureRandom, len: Int): String {
+            val chars = "abcdefghijklmnopqrstuvwxyz"
+            while (true) {
+                val sb = StringBuilder(len)
+                for (i in 0 until len) sb.append(chars[rng.nextInt(chars.length)])
+                val s = sb.toString()
+                if (!s.contains("dspro") && !s.contains("ds")) return s
+            }
+        }
+
+        private fun randAlphaNum(rng: SecureRandom, len: Int): String {
+            val chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            val sb = StringBuilder(len)
+            for (i in 0 until len) sb.append(chars[rng.nextInt(chars.length)])
+            return sb.toString()
+        }
+
+        private fun generateStealthIdentity(rng: SecureRandom, packageName: String): StealthIdentity {
+            // Equal-length, MUTF-8 sort-order-preserving stealth names (zero "dspro" markers):
+            // "com/dspro/guard/" (16) -> "com/" + 5 + "/" + 5 + "/"
+            val gPkgSlash = "com/${randLowerNoDspro(rng, 5)}/${randLowerNoDspro(rng, 5)}/"
+            // "DsProGuardProvider" (18) -> "A" + 17
+            val gSimple = "A${randAlphaNum(rng, 17)}"
+            val gClass = "${gPkgSlash.replace('/', '.')}$gSimple"
+            val gDesc = "L${gPkgSlash}$gSimple;"
+
+            // "com/dspro/core/" (15) -> "com/" + 5 + "/" + 4 + "/"
+            val cPkgSlash = "com/${randLowerNoDspro(rng, 5)}/${randLowerNoDspro(rng, 4)}/"
+            // Strict ASCII order Aa < Ca < Ea < Ga preserves string_ids/type_ids sort order:
+            val cAppSimple = "Aa${randAlphaNum(rng, 14)}" // 16
+            val cFactorySimple = "Ca${randAlphaNum(rng, 19)}" // 21
+            val cLoaderSimple = "Ea${randAlphaNum(rng, 13)}" // 15
+            val cHostSimple = "Ga${randAlphaNum(rng, 18)}" // 20
+            // "ResourceBridgeClassLoader" (25) -> "ResourceD" (between 'B' and 's') + 16
+            val cBridgeSimple = "ResourceD${randAlphaNum(rng, 16)}"
+
+            val cPkgDot = cPkgSlash.replace('/', '.')
+            val cleanPkg = packageName.takeIf { it.isNotBlank() && it != "unknown.package" } ?: "com.app.runtime"
+            val gAuth = "$cleanPkg.${randLowerNoDspro(rng, 4)}_${randLowerNoDspro(rng, 4)}.provider"
+
+            return StealthIdentity(
+                guardProviderClass = gClass,
+                guardProviderDescriptor = gDesc,
+                guardAuthority = gAuth,
+                coreAppClass = "$cPkgDot$cAppSimple",
+                coreFactoryClass = "$cPkgDot$cFactorySimple",
+                coreLoaderClass = "$cPkgDot$cLoaderSimple",
+                guardReplacements = linkedMapOf(
+                    "com/dspro/guard/" to gPkgSlash,
+                    "DsProGuardProvider" to gSimple,
+                ),
+                coreReplacements = linkedMapOf(
+                    "com/dspro/core/" to cPkgSlash,
+                    "DsProApplication" to cAppSimple,
+                    "DsProComponentFactory" to cFactorySimple,
+                    "DsProCoreLoader" to cLoaderSimple,
+                    "DsProHostClassLoader" to cHostSimple,
+                    "ResourceBridgeClassLoader" to cBridgeSimple,
+                ),
+            )
+        }
+
+        private fun findGuardDescriptorInDex(dexBytes: ByteArray): String? {
+            if (DexPatcher.containsAsciiMarker(dexBytes, GUARD_DESCRIPTOR)) {
+                return GUARD_DESCRIPTOR
+            }
+            val gA = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_g0a")
+            if (gA.isNotEmpty() && DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_g0b").isNotEmpty()) {
+                return gA.first().first
+            }
+            return null
+        }
 
         val CORE_A_SENTINEL = byteArrayOf(
             0x1A, 0x9C.toByte(), 0x43, 0xE7.toByte(), 0x85.toByte(), 0x20, 0xF1.toByte(), 0x6B,
@@ -473,11 +558,13 @@ class ApkProtectionProcessor(
             val antiAiShieldActive = config.antiTampering
 
             val collectedDex = mutableListOf<Pair<String, ByteArray>>()
+            val deferredDexoptProfiles = mutableListOf<Pair<String, ByteArray>>()
             val encryptedResourceAssets = mutableListOf<VaultAssetEntry>()
             var manifestBytes: ByteArray? = null
             var preservedGuardPolicyBytes: ByteArray? = null
             var preservedResVaultBytes: ByteArray? = null
             var savedRawArscBytes: ByteArray? = null
+            var previousGuardClass: String? = null
 
             ZipFile(inputFile).use { zipIn ->
                 val countingOut = CountingOutputStream(BufferedOutputStream(FileOutputStream(outputFile), 256 * 1024))
@@ -494,11 +581,15 @@ class ApkProtectionProcessor(
                     val effectivePackageName = manifestPkg.ifBlank {
                         analysis.packageName.takeIf { it.isNotBlank() && it != "unknown.package" }.orEmpty()
                     }
+                    val rng = SecureRandom()
+                    val stealth = generateStealthIdentity(rng, effectivePackageName)
                     val guardAssetName = guardConfigAssetPath(effectivePackageName)
                     val coreAssetName = coreContainerAssetPath(effectivePackageName)
                     val resAssetName = resourceVaultAssetPath(effectivePackageName)
                     val inputHasCoreProtection = manifestSummary?.hasCoreProtection == true || zipIn.getEntry(coreAssetName) != null
-                    val inputHasGuardProvider = manifestSummary?.hasGuardProvider == true
+                    val inputHasGuardProvider = manifestSummary?.hasGuardProvider == true ||
+                        zipIn.getEntry(guardAssetName) != null ||
+                        zipIn.getEntry(resAssetName) != null
 
                     require(!inputHasCoreProtection) {
                         "Input APK is already protected by DS PRO Core Encryption."
@@ -572,10 +663,20 @@ class ApkProtectionProcessor(
                             continue
                         }
 
+                        val entryLower = name.lowercase()
+                        if (entryLower == "assets/dexopt/baseline.prof" || entryLower == "assets/dexopt/baseline.profm") {
+                            deferredDexoptProfiles += name to zipIn.getInputStream(entry).use { it.readBytes() }
+                            continue
+                        }
+
                         if (isClassesDex(name)) {
                             val rawBytes = zipIn.getInputStream(entry).use { it.readBytes() }
-                            if (replaceGuardArtifacts && DexPatcher.containsAsciiMarker(rawBytes, GUARD_DESCRIPTOR)) {
-                                continue
+                            if (replaceGuardArtifacts) {
+                                val foundGuardDesc = findGuardDescriptorInDex(rawBytes)
+                                if (foundGuardDesc != null) {
+                                    previousGuardClass = foundGuardDesc.removePrefix("L").removeSuffix(";").replace('/', '.')
+                                    continue
+                                }
                             }
                             var dexBytes = rawBytes
                             if (config.stripDexDebug) {
@@ -748,12 +849,17 @@ class ApkProtectionProcessor(
                         )
                     }
                     val effectiveInjectGuard = config.requiresRuntimeGuard || (!config.requiresCoreDexContainer && shouldWriteResourceVault)
-                    val shouldEmbedIdentifier = config.activeToggleCount > 0
+                    val hasLegacyIdentifier = manifestSummary?.protectionIdentifier != null
+                    val hasTestOnlyFlag = AxmlManifestPatcher.hasTestOnlyTrue(rawManifest)
+                    var entryClassCandidates: List<String> = emptyList()
                     val finalManifest = if (
                         config.disableDebuggable ||
                         effectiveInjectGuard ||
                         config.requiresCoreDexContainer ||
-                        shouldEmbedIdentifier
+                        config.deviceCertificate ||
+                        config.antiTampering ||
+                        hasLegacyIdentifier ||
+                        hasTestOnlyFlag
                     ) {
                         val patchResult = AxmlManifestPatcher.patch(
                             axmlBytes = rawManifest,
@@ -763,8 +869,15 @@ class ApkProtectionProcessor(
                                 enableCoreProtection = config.requiresCoreDexContainer,
                                 ensurePlayQueries = config.deviceCertificate,
                                 ensureCaptureQueries = config.antiTampering,
-                                protectionIdentifier = if (shouldEmbedIdentifier) AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE else "",
+                                protectionIdentifier = "",
                                 packageName = effectivePackageName,
+                                guardProviderClass = stealth.guardProviderClass,
+                                guardAuthority = stealth.guardAuthority,
+                                coreAppClass = stealth.coreAppClass,
+                                coreFactoryClass = stealth.coreFactoryClass,
+                                clearTestOnly = true,
+                                removeProtectionIdentifier = hasLegacyIdentifier,
+                                replaceGuardProviderClass = previousGuardClass.orEmpty(),
                             ),
                         )
                         debuggableDisabled = patchResult.debuggableDisabled
@@ -775,8 +888,10 @@ class ApkProtectionProcessor(
                         protectionIdentifierEmbedded = patchResult.protectionIdentifierEmbedded
                         originalAppClass = patchResult.originalAppClass
                         originalFactoryClass = patchResult.originalFactoryClass
+                        entryClassCandidates = patchResult.entryClassCandidates
                         patchResult.manifestBytes
                     } else {
+                        entryClassCandidates = AxmlManifestPatcher.extractEntryClassCandidates(rawManifest, effectivePackageName)
                         rawManifest
                     }
 
@@ -787,19 +902,18 @@ class ApkProtectionProcessor(
                         }
                     }
 
-                    val rng = SecureRandom()
                     val candidateCoreSeed = ByteArray(32).also { rng.nextBytes(it) }
                     val candidateGuardSeed = ByteArray(32).also { rng.nextBytes(it) }
                     val candidateResSeed = ByteArray(32).also { rng.nextBytes(it) }
                     val candidateMixSeed = ByteArray(32).also { rng.nextBytes(it) }
 
                     var workingCoreDex = if (config.requiresCoreDexContainer && coreDexBytes != null) {
-                        coreDexBytes
+                        DexPatcher.renameDescriptorsInPlace(coreDexBytes, stealth.coreReplacements)
                     } else {
                         null
                     }
                     var workingGuardDex = if (effectiveInjectGuard && guardDexBytes != null) {
-                        guardDexBytes
+                        DexPatcher.renameDescriptorsInPlace(guardDexBytes, stealth.guardReplacements)
                     } else {
                         null
                     }
@@ -901,7 +1015,8 @@ class ApkProtectionProcessor(
                         }
                     }
 
-                    val sortedOriginalDex = collectedDex.sortedBy { parseDexIndex(it.first) }
+                    val sortedOriginalDex = collectedDex.sortedBy { parseDexIndex(it.first) }.toMutableList()
+                    var entryBound = false
                     if (config.requiresCoreDexContainer && workingCoreDex != null) {
                         require(sortedOriginalDex.isNotEmpty()) { "No classes.dex found to protect." }
                         onStageProgress?.invoke(72, "Encrypting ${sortedOriginalDex.size} DEX & string tables (AES-GCM)...")
@@ -924,6 +1039,7 @@ class ApkProtectionProcessor(
                             encryptStrings = config.stringEncryption,
                             dexIntegrityEnabled = config.dexIntegrityProtection,
                             antiTamperingEnabled = config.antiTampering,
+                            guardProviderClass = if (effectiveInjectGuard) stealth.guardProviderClass else "",
                             coreDexSha256 = coreDexSha256,
                             guardDexSha256 = guardDexSha256,
                             manifestSha256 = manifestSha256,
@@ -965,6 +1081,26 @@ class ApkProtectionProcessor(
                         }
                     } else {
                         onStageProgress?.invoke(72, "Writing hardened DEX files...")
+                        if (effectiveInjectGuard && workingGuardDex != null && entryClassCandidates.isNotEmpty()) {
+                            for (candidateDesc in entryClassCandidates) {
+                                val singleTarget = listOf(candidateDesc)
+                                for (idx in sortedOriginalDex.indices) {
+                                    val (dName, dBytes) = sortedOriginalDex[idx]
+                                    val (patchedDex, ok) = DexPatcher.bindEntryToGuard(
+                                        dexBytes = dBytes,
+                                        targetClassDescriptors = singleTarget,
+                                        guardClassDescriptor = stealth.guardProviderDescriptor,
+                                        bootMethodName = "_b",
+                                    )
+                                    if (ok) {
+                                        sortedOriginalDex[idx] = dName to patchedDex
+                                        entryBound = true
+                                        break
+                                    }
+                                }
+                                if (entryBound) break
+                            }
+                        }
                         var maxDexIndex = 0
                         sortedOriginalDex.forEach { (dexName, dexBytes) ->
                             maxDexIndex = maxOf(maxDexIndex, parseDexIndex(dexName))
@@ -992,6 +1128,18 @@ class ApkProtectionProcessor(
                         }
                     }
 
+                    val dexModified = (config.requiresCoreDexContainer && workingCoreDex != null) ||
+                        (effectiveInjectGuard && workingGuardDex != null) ||
+                        config.stripDexDebug ||
+                        config.controlFlowObfuscation ||
+                        (previousGuardClass != null) ||
+                        entryBound
+                    if (!dexModified && deferredDexoptProfiles.isNotEmpty()) {
+                        for ((profName, profBytes) in deferredDexoptProfiles) {
+                            writeZipBytes(countingOut, zipOut, written, profName, profBytes, keepStored = true)
+                        }
+                    }
+
                     val manifestChanged = !rawManifest.contentEquals(finalManifest)
                     var resolvedOldSeeds: Triple<ByteArray, ByteArray, ByteArray>? = null
                     fun getOldSeeds(): Triple<ByteArray, ByteArray, ByteArray> {
@@ -1000,8 +1148,7 @@ class ApkProtectionProcessor(
                     }
 
                     var writtenPreservedResBytes: ByteArray? = null
-                    if (preservedResVaultBytes != null && !shouldWriteResourceVault) {
-                        val existingRes = preservedResVaultBytes!!
+                    preservedResVaultBytes?.takeIf { !shouldWriteResourceVault }?.let { existingRes ->
                         val outResBytes = if (manifestChanged) {
                             val (_, resSeedOld, mixSeedOld) = getOldSeeds()
                             val oldManifestSha256 = MessageDigest.getInstance("SHA-256").digest(rawManifest)
@@ -1040,10 +1187,10 @@ class ApkProtectionProcessor(
                             manifestSha256 = manifestSha256,
                             integrityEntries = integrityLines,
                             dexIntegrityEntries = dexIntegrityLines,
+                            coreLoaderClass = if (config.requiresCoreDexContainer) stealth.coreLoaderClass else "NONE",
                         )
                         writeZipBytes(countingOut, zipOut, written, guardAssetName, encryptedPolicyBytes, keepStored = true)
-                    } else if (preservedGuardPolicyBytes != null) {
-                        val existingGuard = preservedGuardPolicyBytes!!
+                    } else preservedGuardPolicyBytes?.let { existingGuard ->
                         val dexUpdated = config.stripDexDebug || config.controlFlowObfuscation
                         val outGuardBytes = if (manifestChanged || dexUpdated) {
                             val (guardSeedOld, _, mixSeedOld) = getOldSeeds()
@@ -1498,7 +1645,7 @@ class ApkProtectionProcessor(
             val zipOutBytes = ByteArrayOutputStream()
             val innerCountingOut = CountingOutputStream(zipOutBytes)
             val innerWritten = hashSetOf<String>()
-            val vaultPkg = "${packageName.ifBlank { "com.dspro.vault" }}.dspro.resvault"
+            val vaultPkg = "${packageName.ifBlank { "com.app.resources" }}.resvault"
             val vaultManifest = AxmlManifestPatcher.buildMinimalManifestForTest(
                 packageName = vaultPkg,
                 debuggable = null,
@@ -1564,6 +1711,7 @@ class ApkProtectionProcessor(
             encryptStrings: Boolean,
             dexIntegrityEnabled: Boolean,
             antiTamperingEnabled: Boolean = false,
+            guardProviderClass: String = "",
             coreDexSha256: ByteArray,
             guardDexSha256: ByteArray,
             manifestSha256: ByteArray,
@@ -1643,7 +1791,8 @@ class ApkProtectionProcessor(
                 appendLine(if (antiDumpEnabled) "1" else "0")
                 appendLine(if (encryptStrings) "S1" else "S0")
                 appendLine(dexPayloadDigests)
-                append(if (antiTamperingEnabled) "M1" else "M0")
+                appendLine(if (antiTamperingEnabled) "M1" else "M0")
+                append(guardProviderClass)
             }.toByteArray(Charsets.UTF_8)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1764,6 +1913,7 @@ class ApkProtectionProcessor(
             manifestSha256: ByteArray,
             integrityEntries: List<String>,
             dexIntegrityEntries: List<String>,
+            coreLoaderClass: String = "NONE",
         ): ByteArray {
             var flags = 0
             if (config.detectRoot) flags = flags or 1
@@ -1778,7 +1928,7 @@ class ApkProtectionProcessor(
             val dexEntries = if (config.dexIntegrityProtection) dexIntegrityEntries else emptyList()
             val plain = buildString {
                 appendLine(flags)
-                appendLine("NONE")
+                appendLine(coreLoaderClass.ifBlank { "NONE" })
                 appendLine(entries.size)
                 entries.forEach { appendLine(it) }
                 appendLine(dexEntries.size)
@@ -1823,15 +1973,13 @@ class ApkProtectionProcessor(
         private fun extractGuardSeedsFromDexList(
             dexEntries: List<Pair<String, ByteArray>>,
         ): Triple<ByteArray, ByteArray, ByteArray> {
-            val guardClass = "Lcom/dspro/guard/DsProGuardProvider;"
-            val innerClass = "Lcom/dspro/guard/DsProGuardProvider\$_V;"
             for ((_, dexBytes) in dexEntries) {
-                val gA = DexPatcher.extractStatic32ByteArray(dexBytes, guardClass, "_g0a")
-                val gB = DexPatcher.extractStatic32ByteArray(dexBytes, innerClass, "_g0b")
-                val rA = DexPatcher.extractStatic32ByteArray(dexBytes, guardClass, "_r0a")
-                val rB = DexPatcher.extractStatic32ByteArray(dexBytes, innerClass, "_r0b")
-                val mA = DexPatcher.extractStatic32ByteArray(dexBytes, guardClass, "_m0a")
-                val mB = DexPatcher.extractStatic32ByteArray(dexBytes, innerClass, "_m0b")
+                val gA = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_g0a").firstOrNull()?.second
+                val gB = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_g0b").firstOrNull()?.second
+                val rA = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_r0a").firstOrNull()?.second
+                val rB = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_r0b").firstOrNull()?.second
+                val mA = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_m0a").firstOrNull()?.second
+                val mB = DexPatcher.findStatic32ByteArrayByMethodName(dexBytes, "_m0b").firstOrNull()?.second
                 if (gA != null && gB != null && rA != null && rB != null && mA != null && mB != null) {
                     return Triple(
                         combineShards(gA, gB, 0x22),

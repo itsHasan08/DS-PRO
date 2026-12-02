@@ -101,6 +101,7 @@ final class DsProCoreLoader {
         final boolean stringEncryptionEnabled;
         final String[] dexPayloadDigests;
         final boolean antiTamperingEnabled;
+        final String guardProviderClass;
 
         CoreMetadata(
             int dexCount,
@@ -110,7 +111,8 @@ final class DsProCoreLoader {
             boolean antiDumpEnabled,
             boolean stringEncryptionEnabled,
             String[] dexPayloadDigests,
-            boolean antiTamperingEnabled
+            boolean antiTamperingEnabled,
+            String guardProviderClass
         ) {
             this.dexCount = dexCount;
             this.originalAppClass = originalAppClass;
@@ -120,6 +122,9 @@ final class DsProCoreLoader {
             this.stringEncryptionEnabled = stringEncryptionEnabled;
             this.dexPayloadDigests = dexPayloadDigests != null ? dexPayloadDigests : new String[0];
             this.antiTamperingEnabled = antiTamperingEnabled;
+            this.guardProviderClass = (guardProviderClass != null && !guardProviderClass.isEmpty())
+                ? guardProviderClass
+                : DEFAULT_GUARD_PROVIDER_NAME;
         }
     }
 
@@ -211,7 +216,8 @@ final class DsProCoreLoader {
     private static final String CONTAINER_ASSET = /*O*/"assets/dspro_core.bin"/*O*/;
     private static final String GUARD_POLICY_ASSET = /*O*/"assets/dspro_guard.bin"/*O*/;
     private static final String RESOURCE_VAULT_ASSET = /*O*/"assets/dspro_res.bin"/*O*/;
-    private static final String GUARD_PROVIDER_NAME = /*O*/"com.dspro.guard.DsProGuardProvider"/*O*/;
+    private static final String RESOURCE_VAULT_FILE = /*O*/"dspro_res.bin"/*O*/;
+    private static final String DEFAULT_GUARD_PROVIDER_NAME = /*O*/"com.dspro.guard.DsProGuardProvider"/*O*/;
 
     private static volatile boolean initialized = false;
     private static volatile String initializedPackage = "";
@@ -224,6 +230,8 @@ final class DsProCoreLoader {
     private static volatile boolean activityLifecycleRegistered = false;
     private static volatile boolean cachedSystemMitmFound = false;
     private static volatile long cachedSystemMitmCheckedAt = 0L;
+    private static volatile byte[] cachedManifestSha256 = null;
+    private static volatile Boolean cachedHasResourceVault = null;
 
     private static volatile boolean resourcesMounted = false;
     private static volatile Object cachedResourcesLoader = null;
@@ -261,15 +269,31 @@ final class DsProCoreLoader {
         guardProviderInstantiated = true;
     }
 
+    static String getGuardProviderClassName() {
+        CoreMetadata meta = cachedMetadata;
+        if (meta != null && meta.guardProviderClass != null && !meta.guardProviderClass.isEmpty()) {
+            return meta.guardProviderClass;
+        }
+        return DEFAULT_GUARD_PROVIDER_NAME;
+    }
+
+    static boolean matchesGuardClassName(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        String target = getGuardProviderClassName();
+        return target.equals(name) || name.startsWith(target + "$");
+    }
+
     static void assertGuardActiveIfRequired() {
-        if (Process.isIsolated()) {
+        if (isIsolatedProcess()) {
             return;
         }
         CoreMetadata meta = cachedMetadata;
         if (meta == null || !meta.requireGuard || guardProviderInstantiated) {
             return;
         }
-        throw new SecurityException(/*O*/"DS PRO Protection: Guard integrity compromised"/*O*/);
+        throw new SecurityException(/*O*/"Security check: Guard integrity compromised"/*O*/);
     }
 
     static synchronized void markInitialized(
@@ -286,11 +310,17 @@ final class DsProCoreLoader {
     }
 
     static synchronized void mountEncryptedResources(Context context) {
-        if (context == null || Process.isIsolated()) {
+        if (context == null || isIsolatedProcess()) {
             return;
         }
         if (resourcesMounted) {
             attachResourcesIfMounted(context);
+            return;
+        }
+
+        if (Boolean.FALSE.equals(cachedHasResourceVault)) {
+            wipe(cachedManifestSha256);
+            cachedManifestSha256 = null;
             return;
         }
 
@@ -314,23 +344,30 @@ final class DsProCoreLoader {
         byte[] mixSeed = null;
         byte[] headerMask = null;
         byte[] manifestSha256 = null;
-        try (ZipFile zip = new ZipFile(apkPath)) {
-            ZipEntry entry = zip.getEntry(RESOURCE_VAULT_ASSET);
-            if (entry == null) {
-                return;
-            }
-            manifestSha256 = sha256ZipEntry(zip, /*O*/"AndroidManifest.xml"/*O*/);
-            try (InputStream in = zip.getInputStream(entry)) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream((int) Math.max(4096L, entry.getSize()));
+        try {
+            try (InputStream assetIn = context.getAssets().open(RESOURCE_VAULT_FILE)) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream(16384);
                 byte[] buf = new byte[16384];
                 int n;
-                while ((n = in.read(buf)) != -1) {
+                while ((n = assetIn.read(buf)) != -1) {
                     out.write(buf, 0, n);
                 }
                 blob = out.toByteArray();
+            } catch (Throwable ignored) {
+                return;
             }
             if (blob.length <= 28) {
-                throw new SecurityException(/*O*/"DS PRO Protection: Encrypted resource vault tampered"/*O*/);
+                throw new SecurityException(/*O*/"Security check: Encrypted resource vault tampered"/*O*/);
+            }
+            byte[] cachedSha = cachedManifestSha256;
+            if (cachedSha != null && cachedSha.length == 32) {
+                manifestSha256 = cachedSha.clone();
+                wipe(cachedSha);
+                cachedManifestSha256 = null;
+            } else {
+                try (ZipFile zip = new ZipFile(apkPath)) {
+                    manifestSha256 = sha256ZipEntry(zip, /*O*/"AndroidManifest.xml"/*O*/);
+                }
             }
 
             resSeed = resKeySlot();
@@ -377,7 +414,7 @@ final class DsProCoreLoader {
 
                 boolean mountedApi30 = false;
                 if (Build.VERSION.SDK_INT >= 30) {
-                    File tmp = File.createTempFile(/*O*/".dspro_rv_"/*O*/, ".apk", cacheDir);
+                    File tmp = File.createTempFile(/*O*/".rv_"/*O*/, ".apk", cacheDir);
                     ParcelFileDescriptor pfd = null;
                     try {
                         try (FileOutputStream fos = new FileOutputStream(tmp)) {
@@ -385,10 +422,8 @@ final class DsProCoreLoader {
                             fos.flush();
                         }
                         pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
-                        ResourcesLoader loader = new ResourcesLoader();
-                        loader.addProvider(ResourcesProvider.loadFromApk(pfd));
-                        cachedResourcesLoader = loader;
-                        mountedApi30 = true;
+                        cachedResourcesLoader = Api30.loadFromPfd(pfd);
+                        mountedApi30 = cachedResourcesLoader != null;
                     } catch (Throwable ignored) {
                     } finally {
                         if (pfd != null) {
@@ -401,7 +436,7 @@ final class DsProCoreLoader {
                     }
                 }
                 if (!mountedApi30) {
-                    File vaultFile = new File(cacheDir, /*O*/".dspro_rv_"/*O*/ + Integer.toHexString(apkPath.hashCode()) + ".apk");
+                    File vaultFile = new File(cacheDir, /*O*/".rv_"/*O*/ + Integer.toHexString(apkPath.hashCode()) + ".apk");
                     if (vaultFile.exists()) {
                         vaultFile.setWritable(true);
                         vaultFile.delete();
@@ -421,7 +456,7 @@ final class DsProCoreLoader {
         } catch (SecurityException se) {
             throw se;
         } catch (Throwable t) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Encrypted resource mount failed"/*O*/, t);
+            throw new SecurityException(/*O*/"Security check: Encrypted resource mount failed"/*O*/, t);
         } finally {
             wipe(blob);
             wipe(salt);
@@ -443,11 +478,12 @@ final class DsProCoreLoader {
             if (res == null) {
                 return;
             }
-            if (Build.VERSION.SDK_INT >= 30 && cachedResourcesLoader instanceof ResourcesLoader) {
+            if (Build.VERSION.SDK_INT >= 30 && cachedResourcesLoader != null) {
                 synchronized (attachedResourcesMap) {
                     if (!Boolean.TRUE.equals(attachedResourcesMap.get(res))) {
-                        res.addLoaders((ResourcesLoader) cachedResourcesLoader);
-                        attachedResourcesMap.put(res, Boolean.TRUE);
+                        if (Api30.addLoader(res, cachedResourcesLoader)) {
+                            attachedResourcesMap.put(res, Boolean.TRUE);
+                        }
                     }
                 }
             } else if (cachedLegacyAssetPath != null) {
@@ -470,7 +506,7 @@ final class DsProCoreLoader {
     }
 
     static synchronized void ensureRuntimeBound(Context preferredCtx) {
-        if (!initialized || Process.isIsolated()) {
+        if (!initialized || isIsolatedProcess()) {
             return;
         }
         Context resolvedApp = tryResolveCurrentApplication();
@@ -590,7 +626,7 @@ final class DsProCoreLoader {
         final boolean strictAntiDump,
         final boolean antiTamperingEnabled
     ) {
-        if (coreWatchdogStarted || Process.isIsolated()) {
+        if (coreWatchdogStarted || isIsolatedProcess()) {
             return;
         }
         coreWatchdogStarted = true;
@@ -603,13 +639,15 @@ final class DsProCoreLoader {
                     try {
                         long sleepMs;
                         if (cycle == 0) {
-                            sleepMs = 80L;
+                            sleepMs = 0L;
                         } else if (antiTamperingEnabled || strictAntiDump) {
                             sleepMs = (cycle < 3) ? 800L : 2200L;
                         } else {
                             sleepMs = (cycle < 3) ? 1500L : 5000L;
                         }
-                        Thread.sleep(sleepMs);
+                        if (sleepMs > 0L) {
+                            Thread.sleep(sleepMs);
+                        }
                     } catch (InterruptedException ignored) {
                         return;
                     }
@@ -640,7 +678,7 @@ final class DsProCoreLoader {
                     cycle++;
                 }
             }
-        }, /*O*/"dspro-core-mon"/*O*/);
+        }, /*O*/"core-mon"/*O*/);
         t.setPriority(Thread.MIN_PRIORITY);
         t.setDaemon(true);
         t.start();
@@ -653,7 +691,7 @@ final class DsProCoreLoader {
         }
         try {
             ClassLoader cl = activeClassLoader != null ? activeClassLoader : DsProCoreLoader.class.getClassLoader();
-            Class<?> guardCls = Class.forName(GUARD_PROVIDER_NAME, false, cl);
+            Class<?> guardCls = Class.forName(getGuardProviderClassName(), false, cl);
             Method m = guardCls.getDeclaredMethod("isGuardWatchdogStarted");
             m.setAccessible(true);
             return Boolean.TRUE.equals(m.invoke(null));
@@ -706,17 +744,17 @@ final class DsProCoreLoader {
 
     static void enforcePreDecryptAntiDump(String apkPath, String dataDir, String packageName, boolean strictAntiDump) {
         if (strictAntiDump && (Debug.isDebuggerConnected() || Debug.waitingForDebugger())) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Memory debugger blocked"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Memory debugger blocked"/*O*/);
         }
         if (hasTracerAttached() || hasSuspiciousJavaThreads()
             || hasHookedInstrumentation() || hasHookedPackageManager()) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Memory dumper detected"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Memory dumper detected"/*O*/);
         }
-        if (hasVirtualContainerHints(apkPath, dataDir)) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Virtual container / dumper sandbox blocked"/*O*/);
+        if (hasVirtualContainerHints(apkPath, dataDir, packageName)) {
+            throw new SecurityException(/*O*/"Security check: Virtual container / dumper sandbox blocked"/*O*/);
         }
         if (strictAntiDump && hasDumperSockets(false)) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Dumper socket detected"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Dumper socket detected"/*O*/);
         }
     }
 
@@ -730,13 +768,13 @@ final class DsProCoreLoader {
         boolean allowLoopbackProbe
     ) {
         if (strictAntiDump && (Debug.isDebuggerConnected() || Debug.waitingForDebugger())) {
-            return /*O*/"DS PRO Protection: Memory debugger blocked"/*O*/;
+            return /*O*/"Security check: Memory debugger blocked"/*O*/;
         }
         if (hasTracerAttached()) {
-            return /*O*/"DS PRO Protection: Ptrace dump blocked"/*O*/;
+            return /*O*/"Security check: Ptrace dump blocked"/*O*/;
         }
         if (hasSuspiciousJavaThreads()) {
-            return /*O*/"DS PRO Protection: Memory dumper detected"/*O*/;
+            return /*O*/"Security check: Memory dumper detected"/*O*/;
         }
         if (!deepScan) {
             return null;
@@ -745,54 +783,55 @@ final class DsProCoreLoader {
             || hasHookedPackageManager()
             || hasSuspiciousProcThreads()
             || hasSuspiciousOpenFds(packageName)) {
-            return /*O*/"DS PRO Protection: Memory dumper detected"/*O*/;
+            return /*O*/"Security check: Memory dumper detected"/*O*/;
         }
         if (isRunningInVirtualContainerAndScanMaps(apkPath, dataDir, packageName) || hasHookedInstrumentation()) {
-            return /*O*/"DS PRO Protection: Virtual container / dumper sandbox blocked"/*O*/;
+            return /*O*/"Security check: Virtual container / dumper sandbox blocked"/*O*/;
         }
         if (strictAntiDump && hasDumperSockets(allowLoopbackProbe)) {
-            return /*O*/"DS PRO Protection: Dumper socket detected"/*O*/;
+            return /*O*/"Security check: Dumper socket detected"/*O*/;
         }
         return null;
     }
 
     static void verifyGuardBindingIfRequired(Context context, CoreMetadata meta) {
-        if (context == null || meta == null || !meta.requireGuard || guardBindingVerified || Process.isIsolated()) {
+        if (context == null || meta == null || !meta.requireGuard || guardBindingVerified || isIsolatedProcess()) {
             return;
         }
         try (ZipFile zip = new ZipFile(context.getPackageCodePath())) {
             if (zip.getEntry(GUARD_POLICY_ASSET) == null) {
-                throw new SecurityException(/*O*/"DS PRO Protection: Guard policy missing"/*O*/);
+                throw new SecurityException(/*O*/"Security check: Guard policy missing"/*O*/);
             }
         } catch (SecurityException se) {
             throw se;
         } catch (Throwable t) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Guard check failed"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Guard check failed"/*O*/);
         }
 
         try {
             PackageManager pm = context.getPackageManager();
             String pkg = context.getPackageName();
-            PackageInfo info = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
-                ? pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS))
+            PackageInfo info = (Build.VERSION.SDK_INT >= 33)
+                ? Api33.getPackageInfoProviders(pm, pkg)
                 : pm.getPackageInfo(pkg, PackageManager.GET_PROVIDERS);
+            String expectedProvider = meta.guardProviderClass;
             boolean found = false;
             if (info != null && info.providers != null) {
                 for (ProviderInfo p : info.providers) {
-                    if (p != null && GUARD_PROVIDER_NAME.equals(p.name)) {
+                    if (p != null && expectedProvider.equals(p.name)) {
                         found = true;
                         break;
                     }
                 }
             }
             if (!found) {
-                throw new SecurityException(/*O*/"DS PRO Protection: Guard integrity compromised"/*O*/);
+                throw new SecurityException(/*O*/"Security check: Guard integrity compromised"/*O*/);
             }
             guardBindingVerified = true;
         } catch (SecurityException se) {
             throw se;
         } catch (Throwable t) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Guard verification error"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Guard verification error"/*O*/);
         }
     }
 
@@ -806,7 +845,7 @@ final class DsProCoreLoader {
 
     static DecryptedBundle decryptAll(String apkPath, String packageName, String dataDir, Context context) {
         if (hasTracerAttached() || hasHookedCoreMethods(true)) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Ptrace or runtime hook blocked"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Ptrace or runtime hook blocked"/*O*/);
         }
 
         byte[] salt = null;
@@ -828,9 +867,11 @@ final class DsProCoreLoader {
         try (ZipFile zip = new ZipFile(apkPath)) {
             ZipEntry entry = zip.getEntry(CONTAINER_ASSET);
             if (entry == null) {
-                throw new IllegalStateException(/*O*/"Missing DS PRO protected container."/*O*/);
+                throw new IllegalStateException(/*O*/"Missing protected container."/*O*/);
             }
             manifestSha256 = sha256ZipEntry(zip, /*O*/"AndroidManifest.xml"/*O*/);
+            cachedManifestSha256 = manifestSha256.clone();
+            cachedHasResourceVault = zip.getEntry(RESOURCE_VAULT_ASSET) != null;
             coreDexSha256 = sha256ZipEntry(zip, /*O*/"classes.dex"/*O*/);
             boolean hasGuardAsset = zip.getEntry(GUARD_POLICY_ASSET) != null;
             guardDexSha256 = hasGuardAsset ? sha256ZipEntry(zip, /*O*/"classes2.dex"/*O*/) : new byte[32];
@@ -934,6 +975,9 @@ final class DsProCoreLoader {
                 String digestLine = lines.length >= 9 ? lines[8].trim() : "";
                 String[] expectedDigests = digestLine.isEmpty() ? new String[0] : digestLine.split(",");
                 boolean antiTamperingEnabled = lines.length >= 10 && /*O*/"M1"/*O*/.equals(lines[9].trim());
+                String guardProviderClass = lines.length >= 11 && !lines[10].trim().isEmpty()
+                    ? lines[10].trim()
+                    : DEFAULT_GUARD_PROVIDER_NAME;
 
                 if (antiTamperingEnabled) {
                     Context resolvedCtx = (context != null) ? context : tryResolveCurrentApplication();
@@ -943,7 +987,7 @@ final class DsProCoreLoader {
                     enforcePreDecryptAntiDump(apkPath, dataDir, packageName, true);
                 }
                 if (requireGuard && !hasGuardAsset) {
-                    throw new SecurityException(/*O*/"DS PRO Protection: Guard policy missing"/*O*/);
+                    throw new SecurityException(/*O*/"Security check: Guard policy missing"/*O*/);
                 }
 
                 CoreMetadata meta = new CoreMetadata(
@@ -954,7 +998,8 @@ final class DsProCoreLoader {
                     antiDumpEnabled,
                     encryptStrings,
                     expectedDigests,
-                    antiTamperingEnabled
+                    antiTamperingEnabled,
+                    guardProviderClass
                 );
 
                 final ByteBuffer[] buffers = new ByteBuffer[dexCount];
@@ -1071,7 +1116,7 @@ final class DsProCoreLoader {
                                     latch.countDown();
                                 }
                             }
-                        }, /*O*/"dspro-dex-"/*O*/ + w);
+                        }, /*O*/"dex-w-"/*O*/ + w);
                         worker.start();
                     }
                     latch.await();
@@ -1261,7 +1306,7 @@ final class DsProCoreLoader {
                 int offset = pdis.readInt();
                 int length = pdis.readUnsignedShort();
                 if (offset < 0 || length <= 0 || offset + length > dexBytes.length) {
-                    throw new SecurityException(/*O*/"DS PRO Protection: Invalid string patch offset"/*O*/);
+                    throw new SecurityException(/*O*/"Security check: Invalid string patch offset"/*O*/);
                 }
                 long metaMix = ((offset & 0xFFFFFFFFL) << 24) ^ ((length & 0xFFFFL) << 8) ^ 0xA5L;
                 long s0 = k0 ^ metaMix;
@@ -1298,21 +1343,21 @@ final class DsProCoreLoader {
     ) {
         if (plainDex == null || plainDex.length < 0x70
             || plainDex[0] != 'd' || plainDex[1] != 'e' || plainDex[2] != 'x' || plainDex[3] != '\n') {
-            throw new SecurityException(/*O*/"DS PRO Protection: Invalid DEX payload header"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Invalid DEX payload header"/*O*/);
         }
         ByteBuffer hdr = ByteBuffer.wrap(plainDex, 0, 0x70).order(ByteOrder.LITTLE_ENDIAN);
         int fileSize = hdr.getInt(32);
         int headerSize = hdr.getInt(36);
         int endianTag = hdr.getInt(40);
         if (fileSize != plainDex.length || headerSize != 0x70 || endianTag != 0x12345678) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Corrupted DEX payload structure"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Corrupted DEX payload structure"/*O*/);
         }
         if (expectedSha256Hex != null && !expectedSha256Hex.isEmpty()) {
             sha256.reset();
             sha256.update(plainDex);
             String actualHex = toLowerHex(sha256.digest());
             if (!expectedSha256Hex.equalsIgnoreCase(actualHex)) {
-                throw new SecurityException(/*O*/"DS PRO Protection: DEX integrity verification failed"/*O*/);
+                throw new SecurityException(/*O*/"Security check: DEX integrity verification failed"/*O*/);
             }
         }
     }
@@ -1320,7 +1365,7 @@ final class DsProCoreLoader {
     private static byte[] sha256ZipEntry(ZipFile zip, String entryName) throws Exception {
         ZipEntry e = zip.getEntry(entryName);
         if (e == null) {
-            throw new SecurityException(/*O*/"DS PRO Protection: Core archive altered"/*O*/);
+            throw new SecurityException(/*O*/"Security check: Core archive altered"/*O*/);
         }
         MessageDigest md = MessageDigest.getInstance("SHA-256");
         try (InputStream in = zip.getInputStream(e)) {
@@ -1363,22 +1408,9 @@ final class DsProCoreLoader {
             Object hostPathList = getField(hostLoader, "pathList");
             Object hostElements = getField(hostPathList, "dexElements");
 
-            Object newElements;
-            if (Build.VERSION.SDK_INT >= 27) {
-                ClassLoader memLoader = new InMemoryDexClassLoader(dexBuffers, hostLoader);
-                Object memPathList = getField(memLoader, "pathList");
-                newElements = getField(memPathList, "dexElements");
-            } else {
-                Object accumulated = null;
-                for (ByteBuffer buf : dexBuffers) {
-                    ClassLoader memLoader = new InMemoryDexClassLoader(buf, hostLoader);
-                    Object memPathList = getField(memLoader, "pathList");
-                    Object singleElements = getField(memPathList, "dexElements");
-                    accumulated = (accumulated == null)
-                        ? singleElements
-                        : concatArrays(accumulated, singleElements);
-                }
-                newElements = accumulated;
+            Object newElements = null;
+            if (Build.VERSION.SDK_INT >= 26) {
+                newElements = Api26.buildDexElements(hostLoader, dexBuffers);
             }
 
             if (newElements != null) {
@@ -1386,7 +1418,7 @@ final class DsProCoreLoader {
                 setField(hostPathList, "dexElements", combined);
             }
         } catch (Throwable t) {
-            throw new SecurityException("DS PRO Core classloader attach failed: " + t.getMessage(), t);
+            throw new SecurityException(/*O*/"Core classloader attach failed: "/*O*/ + t.getMessage(), t);
         }
     }
 
@@ -1415,11 +1447,13 @@ final class DsProCoreLoader {
         return false;
     }
 
-    private static boolean hasVirtualContainerHints(String apkPath, String dataDir) {
+    private static boolean hasVirtualContainerHints(String apkPath, String dataDir, String packageName) {
+        String lowerPkg = packageName != null ? packageName.toLowerCase(Locale.US) : "";
         if (apkPath != null) {
             String lower = apkPath.toLowerCase(Locale.US);
-            if (lower.contains(/*O*/"/data/data/"/*O*/)
-                || lower.contains(/*O*/"/data/user/"/*O*/)
+            boolean foreignDataDir = (lower.contains(/*O*/"/data/data/"/*O*/) || lower.contains(/*O*/"/data/user/"/*O*/))
+                && (lowerPkg.isEmpty() || !lower.contains("/" + lowerPkg + "/"));
+            if (foreignDataDir
                 || lower.contains(/*O*/"/sdcard/"/*O*/)
                 || lower.contains(/*O*/"/storage/emulated/"/*O*/)
                 || lower.contains(/*O*/"/virtual/"/*O*/)
@@ -1471,12 +1505,12 @@ final class DsProCoreLoader {
     }
 
     private static boolean isRunningInVirtualContainerAndScanMaps(String apkPath, String dataDir, String packageName) {
-        if (hasVirtualContainerHints(apkPath, dataDir)) {
+        if (hasVirtualContainerHints(apkPath, dataDir, packageName)) {
             return true;
         }
         boolean checkPkgInMaps = false;
         String cmdline = readCmdline();
-        if (!cmdline.isEmpty() && !Process.isIsolated() && packageName != null && !packageName.isEmpty() && !cmdline.startsWith(packageName)) {
+        if (!cmdline.isEmpty() && !isIsolatedProcess() && packageName != null && !packageName.isEmpty() && !cmdline.startsWith(packageName)) {
             checkPkgInMaps = true;
         }
         return scanProcMaps(packageName, checkPkgInMaps);
@@ -1566,10 +1600,8 @@ final class DsProCoreLoader {
             if (Modifier.isNative(decryptMethod.getModifiers())) {
                 return true;
             }
-            for (Constructor<?> ctor : InMemoryDexClassLoader.class.getDeclaredConstructors()) {
-                if (Modifier.isNative(ctor.getModifiers())) {
-                    return true;
-                }
+            if (Build.VERSION.SDK_INT >= 26 && Api26.hasHookedInMemoryDexClassLoader()) {
+                return true;
             }
             try {
                 Method openDex = DexFile.class.getDeclaredMethod("openDexFile", String.class, String.class, int.class);
@@ -2046,7 +2078,7 @@ final class DsProCoreLoader {
                 if (resolved != null) {
                     for (Proxy p : resolved) {
                         if (p != null && p.type() != Proxy.Type.DIRECT) {
-                            return /*O*/"DS PRO Protection: Proxy interception blocked"/*O*/;
+                            return /*O*/"Security check: Proxy interception blocked"/*O*/;
                         }
                     }
                 }
@@ -2055,13 +2087,15 @@ final class DsProCoreLoader {
         }
 
         boolean vpnTransport = false;
-        if (context != null && !Process.isIsolated()) {
+        if (context != null && !isIsolatedProcess()) {
             try {
                 ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
                 if (cm != null) {
-                    ProxyInfo defaultProxy = cm.getDefaultProxy();
-                    if (isActiveProxyInfo(defaultProxy)) {
-                        return /*O*/"DS PRO Protection: System HTTP proxy capture blocked"/*O*/;
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        ProxyInfo defaultProxy = Api23.getDefaultProxy(cm);
+                        if (isActiveProxyInfo(defaultProxy)) {
+                            return /*O*/"Security check: System HTTP proxy capture blocked"/*O*/;
+                        }
                     }
                     Network[] allNets = cm.getAllNetworks();
                     if (allNets != null) {
@@ -2077,10 +2111,10 @@ final class DsProCoreLoader {
                             LinkProperties lp = cm.getLinkProperties(net);
                             if (lp != null) {
                                 if (isActiveProxyInfo(lp.getHttpProxy())) {
-                                    return /*O*/"DS PRO Protection: Network HTTP proxy capture blocked"/*O*/;
+                                    return /*O*/"Security check: Network HTTP proxy capture blocked"/*O*/;
                                 }
                                 if (isVpn && hasCaptureVpnSignature(lp)) {
-                                    return /*O*/"DS PRO Protection: VPN packet capture tunnel blocked"/*O*/;
+                                    return /*O*/"Security check: VPN packet capture tunnel blocked"/*O*/;
                                 }
                             }
                         }
@@ -2091,21 +2125,21 @@ final class DsProCoreLoader {
         }
 
         boolean activeTunnel = hasActiveTunnelInterface();
-        if (deepScan && context != null && !Process.isIsolated()) {
+        if (deepScan && context != null && !isIsolatedProcess()) {
             String capTool = findInstalledCaptureTool(context);
             if (capTool != null) {
-                return /*O*/"DS PRO Protection: Packet capture tool blocked ("/*O*/ + capTool + ")";
+                return /*O*/"Security check: Packet capture tool blocked ("/*O*/ + capTool + ")";
             }
         }
 
         if ((activeTunnel || vpnTransport) && hasLocalCaptureProxyPortListening(allowLoopbackProbe)) {
-            return /*O*/"DS PRO Protection: VPN packet capture blocked"/*O*/;
+            return /*O*/"Security check: VPN packet capture blocked"/*O*/;
         }
         if (!deepScan) {
             return null;
         }
         if (hasUserOrMitmCaCert(allowLoopbackProbe)) {
-            return /*O*/"DS PRO Protection: MITM SSL certificate blocked"/*O*/;
+            return /*O*/"Security check: MITM SSL certificate blocked"/*O*/;
         }
         if (containsInFile(
             /*O*/"/proc/net/unix"/*O*/,
@@ -2121,10 +2155,10 @@ final class DsProCoreLoader {
             /*O*/"hev-socks5"/*O*/,
             /*O*/"badvpn"/*O*/
         )) {
-            return /*O*/"DS PRO Protection: Packet capture socket blocked"/*O*/;
+            return /*O*/"Security check: Packet capture socket blocked"/*O*/;
         }
         if (hasSslUnpinningOrNetworkHook()) {
-            return /*O*/"DS PRO Protection: SSL capture hook blocked"/*O*/;
+            return /*O*/"Security check: SSL capture hook blocked"/*O*/;
         }
         return null;
     }
@@ -2331,7 +2365,7 @@ final class DsProCoreLoader {
             }
         }
         if (allowLoopbackProbe) {
-            int[] capturePorts = new int[] { 8888, 8899, 8866, 8877, 9099, 23456, 8080, 9090, 9000 };
+            int[] capturePorts = new int[] { 8888, 8899, 8866, 8877, 9099, 23456 };
             for (int port : capturePorts) {
                 if (isLocalPortListening(port)) {
                     return true;
@@ -2339,6 +2373,33 @@ final class DsProCoreLoader {
             }
         }
         return false;
+    }
+
+    private static boolean isCaptureMitmCert(X509Certificate x509) {
+        String info = safeLower(x509.getSubjectX500Principal().getName())
+            + " "
+            + safeLower(x509.getIssuerX500Principal().getName());
+        return info.contains(/*O*/"httpcanary"/*O*/)
+            || info.contains(/*O*/"greyshirts"/*O*/)
+            || info.contains(/*O*/"packet capture"/*O*/)
+            || info.contains(/*O*/"pcapdroid"/*O*/)
+            || info.contains(/*O*/"reqable"/*O*/)
+            || info.contains(/*O*/"proxypin"/*O*/)
+            || info.contains(/*O*/"mitmproxy"/*O*/)
+            || info.contains(/*O*/"portswigger"/*O*/)
+            || info.contains(/*O*/"burp"/*O*/)
+            || info.contains(/*O*/"burpsuite"/*O*/)
+            || info.contains(/*O*/"charles"/*O*/)
+            || info.contains(/*O*/"fiddler"/*O*/)
+            || info.contains(/*O*/"do_not_trust"/*O*/)
+            || info.contains(/*O*/"netcapture"/*O*/)
+            || info.contains(/*O*/"sslcapture"/*O*/)
+            || info.contains(/*O*/"tpacketcapture"/*O*/)
+            || info.contains(/*O*/"sandroproxy"/*O*/)
+            || info.contains(/*O*/"stormsniffer"/*O*/)
+            || info.contains(/*O*/"httptoolkit"/*O*/)
+            || info.contains(/*O*/"movecert"/*O*/)
+            || info.contains(/*O*/"trustusercert"/*O*/);
     }
 
     private static boolean hasUserOrMitmCaCert(boolean scanSystemStore) {
@@ -2356,36 +2417,17 @@ final class DsProCoreLoader {
                 String alias = aliases.nextElement();
                 if (alias == null) continue;
                 if (alias.startsWith("user:")) {
-                    return true;
+                    Certificate cert = ks.getCertificate(alias);
+                    if (cert instanceof X509Certificate && isCaptureMitmCert((X509Certificate) cert)) {
+                        return true;
+                    }
+                    continue;
                 }
                 if (refreshSystemCerts && alias.startsWith("system:")) {
                     Certificate cert = ks.getCertificate(alias);
-                    if (cert instanceof X509Certificate) {
-                        X509Certificate x509 = (X509Certificate) cert;
-                        String info = safeLower(x509.getSubjectX500Principal().getName())
-                            + " "
-                            + safeLower(x509.getIssuerX500Principal().getName());
-                        if (info.contains(/*O*/"httpcanary"/*O*/)
-                            || info.contains(/*O*/"greyshirts"/*O*/)
-                            || info.contains(/*O*/"packet capture"/*O*/)
-                            || info.contains(/*O*/"pcapdroid"/*O*/)
-                            || info.contains(/*O*/"reqable"/*O*/)
-                            || info.contains(/*O*/"proxypin"/*O*/)
-                            || info.contains(/*O*/"mitmproxy"/*O*/)
-                            || info.contains(/*O*/"portswigger"/*O*/)
-                            || info.contains(/*O*/"charles"/*O*/)
-                            || info.contains(/*O*/"fiddler"/*O*/)
-                            || info.contains(/*O*/"do_not_trust"/*O*/)
-                            || info.contains(/*O*/"netcapture"/*O*/)
-                            || info.contains(/*O*/"sslcapture"/*O*/)
-                            || info.contains(/*O*/"tpacketcapture"/*O*/)
-                            || info.contains(/*O*/"sandroproxy"/*O*/)
-                            || info.contains(/*O*/"stormsniffer"/*O*/)
-                            || info.contains(/*O*/"httptoolkit"/*O*/)
-                            || info.contains(/*O*/"movecert"/*O*/)) {
-                            foundSystemMitm = true;
-                            break;
-                        }
+                    if (cert instanceof X509Certificate && isCaptureMitmCert((X509Certificate) cert)) {
+                        foundSystemMitm = true;
+                        break;
                     }
                 }
             }
@@ -2441,6 +2483,76 @@ final class DsProCoreLoader {
             /*O*/"reqable"/*O*/,
             /*O*/"pcapdroid"/*O*/
         );
+    }
+
+    private static boolean isIsolatedProcess() {
+        if (Build.VERSION.SDK_INT >= 28) {
+            return Api28.isIsolated();
+        }
+        return (Process.myUid() % 100000) >= 99000;
+    }
+
+    private static final class Api23 {
+        static ProxyInfo getDefaultProxy(ConnectivityManager cm) {
+            return cm.getDefaultProxy();
+        }
+    }
+
+    private static final class Api28 {
+        static boolean isIsolated() {
+            return Process.isIsolated();
+        }
+    }
+
+    private static final class Api26 {
+        static Object buildDexElements(ClassLoader hostLoader, ByteBuffer[] dexBuffers) throws Exception {
+            if (Build.VERSION.SDK_INT >= 27) {
+                ClassLoader memLoader = new InMemoryDexClassLoader(dexBuffers, hostLoader);
+                Object memPathList = getField(memLoader, "pathList");
+                return getField(memPathList, "dexElements");
+            }
+            Object accumulated = null;
+            for (ByteBuffer buf : dexBuffers) {
+                ClassLoader memLoader = new InMemoryDexClassLoader(buf, hostLoader);
+                Object memPathList = getField(memLoader, "pathList");
+                Object singleElements = getField(memPathList, "dexElements");
+                accumulated = (accumulated == null)
+                    ? singleElements
+                    : concatArrays(accumulated, singleElements);
+            }
+            return accumulated;
+        }
+
+        static boolean hasHookedInMemoryDexClassLoader() {
+            for (Constructor<?> ctor : InMemoryDexClassLoader.class.getDeclaredConstructors()) {
+                if (Modifier.isNative(ctor.getModifiers())) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    private static final class Api30 {
+        static Object loadFromPfd(ParcelFileDescriptor pfd) throws Exception {
+            ResourcesLoader loader = new ResourcesLoader();
+            loader.addProvider(ResourcesProvider.loadFromApk(pfd));
+            return loader;
+        }
+
+        static boolean addLoader(Resources res, Object loaderObj) {
+            if (loaderObj instanceof ResourcesLoader) {
+                res.addLoaders((ResourcesLoader) loaderObj);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static final class Api33 {
+        static PackageInfo getPackageInfoProviders(PackageManager pm, String pkg) throws Exception {
+            return pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS));
+        }
     }
 
     private DsProCoreLoader() {

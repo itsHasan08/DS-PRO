@@ -110,6 +110,9 @@ class ApkAnalyzerEngine(private val context: Context) {
         var hasManifest = false
         var manifestSummary: AxmlSecuritySummary? = null
         var dexCount = 0
+        var hasCoreBin = false
+        var hasGuardBin = false
+        var hasResBin = false
 
         ZipFile(apkFile).use { zip ->
             val entries = zip.entries()
@@ -123,6 +126,12 @@ class ApkAnalyzerEngine(private val context: Context) {
                     manifestSummary = zip.getInputStream(entry).use { stream ->
                         AxmlManifestPatcher.inspectSecuritySummary(stream.readBytes())
                     }
+                } else if (name == ApkProtectionProcessor.CORE_CONTAINER_ASSET) {
+                    hasCoreBin = true
+                } else if (name == ApkProtectionProcessor.GUARD_POLICY_ASSET) {
+                    hasGuardBin = true
+                } else if (name == ApkProtectionProcessor.RESOURCE_VAULT_ASSET) {
+                    hasResBin = true
                 } else if (name.startsWith("classes") && name.endsWith(".dex") && name.indexOf('/') == -1) {
                     dexCount++
                 }
@@ -158,8 +167,8 @@ class ApkAnalyzerEngine(private val context: Context) {
             isSigned = isSigned,
             isDebuggable = manifestSummary?.isDebuggable ?: false,
             allowsBackup = manifestSummary?.allowsBackup ?: true,
-            hasGuardProvider = manifestSummary?.hasGuardProvider ?: false,
-            hasCoreProtection = manifestSummary?.hasCoreProtection ?: false,
+            hasGuardProvider = (manifestSummary?.hasGuardProvider == true) || hasGuardBin || hasResBin,
+            hasCoreProtection = (manifestSummary?.hasCoreProtection == true) || hasCoreBin,
             protectionIdentifier = protectionIdentifier,
         )
     }

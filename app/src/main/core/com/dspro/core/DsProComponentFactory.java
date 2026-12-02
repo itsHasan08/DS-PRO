@@ -187,7 +187,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
     @Override
     public ContentProvider instantiateProvider(ClassLoader cl, String className)
         throws InstantiationException, IllegalAccessException, ClassNotFoundException {
-        if ("com.dspro.guard.DsProGuardProvider".equals(className)) {
+        if (DsProCoreLoader.matchesGuardClassName(className)) {
             DsProCoreLoader.markGuardProviderInstantiated();
         }
         DsProCoreLoader.ensureRuntimeBound(null);

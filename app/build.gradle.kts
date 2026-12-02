@@ -193,7 +193,7 @@ abstract class BuildGuardDexTask : DefaultTask() {
         listOf(
           d8Bin.absolutePath,
           "--release",
-          "--min-api", "26",
+          "--min-api", "21",
           "--lib", platformJar.absolutePath,
           "--output", dexTempDir.absolutePath,
         ) + classFiles,

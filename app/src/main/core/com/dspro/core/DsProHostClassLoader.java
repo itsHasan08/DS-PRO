@@ -48,10 +48,24 @@ final class DsProHostClassLoader extends PathClassLoader {
         return (ClassLoader) _v0[_vSalt ^ 1];
     }
 
+    private static volatile String cachedSelfPrefix = null;
+
+    private static String selfPackagePrefix() {
+        String p = cachedSelfPrefix;
+        if (p == null) {
+            String full = DsProHostClassLoader.class.getName();
+            int dot = full.lastIndexOf('.');
+            p = (dot > 0) ? full.substring(0, dot + 1) : "";
+            cachedSelfPrefix = p;
+        }
+        return p;
+    }
+
     private static boolean isSystemOrCorePrefix(String name) {
         if (name == null) {
             return false;
         }
+        String selfPkg = selfPackagePrefix();
         return name.startsWith("java.")
             || name.startsWith("javax.")
             || name.startsWith("dalvik.")
@@ -60,7 +74,8 @@ final class DsProHostClassLoader extends PathClassLoader {
             || name.startsWith("org.w3c.")
             || name.startsWith("org.xml.")
             || name.startsWith("org.json.")
-            || name.startsWith("com.dspro.")
+            || (!selfPkg.isEmpty() && name.startsWith(selfPkg))
+            || DsProCoreLoader.matchesGuardClassName(name)
             || (name.startsWith("android.")
                 && !name.startsWith("android.support.")
                 && !name.startsWith("android.arch.")

@@ -12,6 +12,13 @@ data class AxmlPatchOptions(
     val ensureCaptureQueries: Boolean = false,
     val protectionIdentifier: String = "",
     val packageName: String = "",
+    val guardProviderClass: String = AxmlManifestPatcher.GUARD_PROVIDER_CLASS,
+    val guardAuthority: String = "",
+    val coreAppClass: String = AxmlManifestPatcher.CORE_APP_CLASS,
+    val coreFactoryClass: String = AxmlManifestPatcher.CORE_FACTORY_CLASS,
+    val clearTestOnly: Boolean = false,
+    val removeProtectionIdentifier: Boolean = false,
+    val replaceGuardProviderClass: String = "",
 )
 
 data class AxmlPatchResult(
@@ -25,6 +32,11 @@ data class AxmlPatchResult(
     val originalAppClass: String = "",
     val originalFactoryClass: String = "",
     val manifestPackageName: String = "",
+    val guardProviderClass: String = "",
+    val coreAppClass: String = "",
+    val coreFactoryClass: String = "",
+    val entryClassCandidates: List<String> = emptyList(),
+    val testOnlyCleared: Boolean = false,
 )
 
 data class AxmlSecuritySummary(
@@ -99,9 +111,11 @@ object AxmlManifestPatcher {
     private const val ATTR_MULTIPROCESS = 0x01010013
     private const val ATTR_AUTHORITIES = 0x01010018
     private const val ATTR_VALUE = 0x01010024
+    private const val ATTR_TEST_ONLY = 0x01010272
     private const val ATTR_ALLOW_BACKUP = 0x01010280
     private const val ATTR_INIT_ORDER = 0x010103a8
     private const val ATTR_APP_COMPONENT_FACTORY = 0x0101057a
+    private const val GUARD_INIT_ORDER = 1999999999
 
     private data class StyleSpan(
         var nameIdx: Int,
@@ -306,15 +320,41 @@ object AxmlManifestPatcher {
         }.getOrNull()
     }
 
+    fun hasTestOnlyTrue(axmlBytes: ByteArray): Boolean {
+        return runCatching {
+            val doc = parse(axmlBytes)
+            val app = doc.chunks.filterIsInstance<XmlChunk.StartElement>()
+                .firstOrNull { doc.strings.getOrNull(it.nameIdx) == "application" } ?: return@runCatching false
+            app.attributes.any { attr ->
+                (doc.resourceMap.getOrNull(attr.nameIdx) == ATTR_TEST_ONLY ||
+                    doc.strings.getOrNull(attr.nameIdx) == "testOnly") && attr.data != 0
+            }
+        }.getOrDefault(false)
+    }
+
+    fun extractEntryClassCandidates(axmlBytes: ByteArray, packageName: String = ""): List<String> {
+        return runCatching {
+            val doc = parse(axmlBytes)
+            val manifestPkg = resolvePackageName(doc).ifBlank { packageName }
+            extractEntryClassCandidatesFromDoc(doc, manifestPkg)
+        }.getOrDefault(emptyList())
+    }
+
     fun patch(axmlBytes: ByteArray, options: AxmlPatchOptions): AxmlPatchResult {
         val identifier = options.protectionIdentifier.trim()
+        val hasTestOnlyFlag = options.clearTestOnly && hasTestOnlyTrue(axmlBytes)
         if (!options.disableDebuggable &&
             !options.injectGuardProvider &&
             !options.enableCoreProtection &&
             !options.ensurePlayQueries &&
             !options.ensureCaptureQueries &&
+            !options.removeProtectionIdentifier &&
+            !hasTestOnlyFlag &&
             identifier.isEmpty()
         ) {
+            val doc = runCatching { parse(axmlBytes) }.getOrNull()
+            val pkg = if (doc != null) resolvePackageName(doc).ifBlank { options.packageName } else options.packageName
+            val candidates = if (doc != null) extractEntryClassCandidatesFromDoc(doc, pkg) else emptyList()
             return AxmlPatchResult(
                 manifestBytes = axmlBytes,
                 debuggableDisabled = false,
@@ -323,12 +363,14 @@ object AxmlManifestPatcher {
                 playQueriesInjected = false,
                 captureQueriesInjected = false,
                 protectionIdentifierEmbedded = false,
-                manifestPackageName = resolvePackageName(axmlBytes),
+                manifestPackageName = pkg,
+                entryClassCandidates = candidates,
             )
         }
 
         val doc = parse(axmlBytes)
         val manifestPkg = resolvePackageName(doc).ifBlank { options.packageName }
+        val prePatchEntryCandidates = extractEntryClassCandidatesFromDoc(doc, manifestPkg)
 
         val appIdx = doc.chunks.indexOfFirst { chunk ->
             chunk is XmlChunk.StartElement && doc.strings.getOrNull(chunk.nameIdx) == "application"
@@ -344,6 +386,24 @@ object AxmlManifestPatcher {
         var protectionIdentifierEmbedded = false
         var originalAppClass = ""
         var originalFactoryClass = ""
+        var testOnlyCleared = false
+
+        val effGuardProviderClass = options.guardProviderClass.ifBlank { GUARD_PROVIDER_CLASS }
+        val effCoreAppClass = options.coreAppClass.ifBlank { CORE_APP_CLASS }
+        val effCoreFactoryClass = options.coreFactoryClass.ifBlank { CORE_FACTORY_CLASS }
+
+        if (options.clearTestOnly) {
+            val testOnlyAttr = appElem.attributes.firstOrNull { attr ->
+                doc.resourceMap.getOrNull(attr.nameIdx) == ATTR_TEST_ONLY ||
+                    doc.strings.getOrNull(attr.nameIdx) == "testOnly"
+            }
+            if (testOnlyAttr != null && testOnlyAttr.data != 0) {
+                testOnlyAttr.rawValueIdx = -1
+                testOnlyAttr.dataType = TYPE_INT_BOOLEAN
+                testOnlyAttr.data = 0
+                testOnlyCleared = true
+            }
+        }
 
         if (options.disableDebuggable) {
             val attrNameIdx = doc.ensureResourceAttrString("debuggable", ATTR_DEBUGGABLE)
@@ -356,15 +416,15 @@ object AxmlManifestPatcher {
             val nameAttrIdx = doc.ensureResourceAttrString("name", ATTR_NAME)
             val factoryAttrIdx = doc.ensureResourceAttrString("appComponentFactory", ATTR_APP_COMPONENT_FACTORY)
             val androidNsIdx = ensureAndroidNsIndex(doc)
-            val coreAppValIdx = doc.ensurePlainString(CORE_APP_CLASS)
-            val coreFactoryValIdx = doc.ensurePlainString(CORE_FACTORY_CLASS)
+            val coreAppValIdx = doc.ensurePlainString(effCoreAppClass)
+            val coreFactoryValIdx = doc.ensurePlainString(effCoreFactoryClass)
 
             val prevAppRaw = getStringAttr(doc, appElem, ATTR_NAME)
-            if (prevAppRaw.isNotBlank() && prevAppRaw != CORE_APP_CLASS) {
+            if (prevAppRaw.isNotBlank() && prevAppRaw != effCoreAppClass && prevAppRaw != CORE_APP_CLASS) {
                 originalAppClass = normalizeClassName(prevAppRaw, manifestPkg)
             }
             val prevFactoryRaw = getStringAttr(doc, appElem, ATTR_APP_COMPONENT_FACTORY)
-            if (prevFactoryRaw.isNotBlank() && prevFactoryRaw != CORE_FACTORY_CLASS) {
+            if (prevFactoryRaw.isNotBlank() && prevFactoryRaw != effCoreFactoryClass && prevFactoryRaw != CORE_FACTORY_CLASS) {
                 originalFactoryClass = normalizeClassName(prevFactoryRaw, manifestPkg)
             }
 
@@ -374,20 +434,42 @@ object AxmlManifestPatcher {
         }
 
         if (options.injectGuardProvider) {
-            val alreadyHasProvider = doc.chunks.any { chunk ->
-                chunk is XmlChunk.StartElement &&
-                    doc.strings.getOrNull(chunk.nameIdx) == "provider" &&
+            val pkg = manifestPkg.ifBlank { "app" }
+            val effAuthority = options.guardAuthority.ifBlank { "$pkg.dspro.guard" }
+            val replaceTarget = options.replaceGuardProviderClass.trim()
+            val matchingNames = buildSet {
+                add(effGuardProviderClass)
+                add(GUARD_PROVIDER_CLASS)
+                if (replaceTarget.isNotEmpty()) add(replaceTarget)
+            }
+            val existingProvider = doc.chunks.filterIsInstance<XmlChunk.StartElement>().firstOrNull { chunk ->
+                doc.strings.getOrNull(chunk.nameIdx) == "provider" &&
                     chunk.attributes.any { attr ->
                         val attrResId = doc.resourceMap.getOrNull(attr.nameIdx)
                         val attrName = doc.strings.getOrNull(attr.nameIdx)
                         (attrResId == ATTR_NAME || attrName == "name") &&
                             attr.dataType == TYPE_STRING &&
-                            doc.strings.getOrNull(attr.data) == GUARD_PROVIDER_CLASS
+                            doc.strings.getOrNull(attr.data) in matchingNames
                     }
             }
 
-            if (!alreadyHasProvider) {
-                val pkg = manifestPkg.ifBlank { "app" }
+            if (existingProvider != null) {
+                val androidNsIdx = ensureAndroidNsIndex(doc)
+                val nameAttrIdx = doc.ensureResourceAttrString("name", ATTR_NAME)
+                val authoritiesAttrIdx = doc.ensureResourceAttrString("authorities", ATTR_AUTHORITIES)
+                val initOrderAttrIdx = doc.ensureResourceAttrString("initOrder", ATTR_INIT_ORDER)
+                val classValIdx = doc.ensurePlainString(effGuardProviderClass)
+                val authorityValIdx = doc.ensurePlainString(effAuthority)
+                setOrInsertStringAttr(doc, existingProvider, androidNsIdx, nameAttrIdx, ATTR_NAME, classValIdx)
+                setOrInsertStringAttr(doc, existingProvider, androidNsIdx, authoritiesAttrIdx, ATTR_AUTHORITIES, authorityValIdx)
+                val initAttr = existingProvider.attributes.firstOrNull {
+                    it.nameIdx == initOrderAttrIdx || doc.resourceMap.getOrNull(it.nameIdx) == ATTR_INIT_ORDER
+                }
+                if (initAttr != null) {
+                    initAttr.dataType = TYPE_INT_DEC
+                    initAttr.data = GUARD_INIT_ORDER
+                }
+            } else {
                 val nameAttrIdx = doc.ensureResourceAttrString("name", ATTR_NAME)
                 val exportedAttrIdx = doc.ensureResourceAttrString("exported", ATTR_EXPORTED)
                 val multiprocessAttrIdx = doc.ensureResourceAttrString("multiprocess", ATTR_MULTIPROCESS)
@@ -396,8 +478,8 @@ object AxmlManifestPatcher {
 
                 val androidNsIdx = ensureAndroidNsIndex(doc)
                 val providerTagIdx = doc.ensurePlainString("provider")
-                val classValIdx = doc.ensurePlainString(GUARD_PROVIDER_CLASS)
-                val authorityValIdx = doc.ensurePlainString("$pkg.dspro.guard")
+                val classValIdx = doc.ensurePlainString(effGuardProviderClass)
+                val authorityValIdx = doc.ensurePlainString(effAuthority)
 
                 val providerStart = XmlChunk.StartElement(
                     lineNumber = appElem.lineNumber,
@@ -453,7 +535,7 @@ object AxmlManifestPatcher {
                             valueSize = 8,
                             res0 = 0,
                             dataType = TYPE_INT_DEC,
-                            data = Int.MAX_VALUE,
+                            data = GUARD_INIT_ORDER,
                         ),
                     ),
                 )
@@ -528,6 +610,8 @@ object AxmlManifestPatcher {
                 doc.chunks.add(currentAppIdx + 1, metaStart)
             }
             protectionIdentifierEmbedded = true
+        } else if (options.removeProtectionIdentifier) {
+            removeMetaDataElementByName(doc, PROTECTION_IDENTIFIER_META_NAME)
         }
 
         if (options.ensurePlayQueries) {
@@ -548,7 +632,111 @@ object AxmlManifestPatcher {
             originalAppClass = originalAppClass,
             originalFactoryClass = originalFactoryClass,
             manifestPackageName = manifestPkg,
+            guardProviderClass = if (guardProviderInjected) effGuardProviderClass else "",
+            coreAppClass = if (coreProtectionInjected) effCoreAppClass else "",
+            coreFactoryClass = if (coreProtectionInjected) effCoreFactoryClass else "",
+            entryClassCandidates = prePatchEntryCandidates,
+            testOnlyCleared = testOnlyCleared,
         )
+    }
+
+    private fun extractEntryClassCandidatesFromDoc(doc: ParsedAxml, manifestPkg: String): List<String> {
+        val candidates = LinkedHashSet<String>()
+        fun toDescriptor(rawName: String): String? {
+            val normalized = normalizeClassName(rawName, manifestPkg)
+            if (normalized.isBlank() ||
+                normalized == "android.app.Application" ||
+                normalized == CORE_APP_CLASS
+            ) {
+                return null
+            }
+            return "L${normalized.replace('.', '/')};"
+        }
+
+        val appElem = doc.chunks.filterIsInstance<XmlChunk.StartElement>()
+            .firstOrNull { doc.strings.getOrNull(it.nameIdx) == "application" }
+        val appNameRaw = appElem?.let { getStringAttr(doc, it, ATTR_NAME) }.orEmpty()
+        toDescriptor(appNameRaw)?.let { candidates += it }
+
+        val launcherActivities = mutableListOf<String>()
+        val otherActivities = mutableListOf<String>()
+        var currentActivityClass: String? = null
+        var currentActivityDepth = -1
+        var hasMainAction = false
+        var hasLauncherCategory = false
+        var depth = 0
+
+        for (chunk in doc.chunks) {
+            when (chunk) {
+                is XmlChunk.StartElement -> {
+                    val tag = doc.strings.getOrNull(chunk.nameIdx)
+                    if (depth == 2 && (tag == "activity" || tag == "activity-alias")) {
+                        val rawAct = getAttrStringByNameOrResId(doc, chunk, "targetActivity", 0x01010202)
+                            .ifBlank { getStringAttr(doc, chunk, ATTR_NAME) }
+                        currentActivityClass = toDescriptor(rawAct)
+                        currentActivityDepth = depth
+                        hasMainAction = false
+                        hasLauncherCategory = false
+                    } else if (currentActivityClass != null && depth == 4 && tag == "action") {
+                        if (getStringAttr(doc, chunk, ATTR_NAME) == "android.intent.action.MAIN") {
+                            hasMainAction = true
+                        }
+                    } else if (currentActivityClass != null && depth == 4 && tag == "category") {
+                        if (getStringAttr(doc, chunk, ATTR_NAME) == "android.intent.category.LAUNCHER") {
+                            hasLauncherCategory = true
+                        }
+                    }
+                    depth++
+                }
+                is XmlChunk.EndElement -> {
+                    depth = (depth - 1).coerceAtLeast(0)
+                    if (depth == currentActivityDepth && currentActivityClass != null) {
+                        val desc = currentActivityClass
+                        if (hasMainAction && hasLauncherCategory) {
+                            launcherActivities += desc
+                        } else {
+                            otherActivities += desc
+                        }
+                        currentActivityClass = null
+                        currentActivityDepth = -1
+                    }
+                }
+                else -> Unit
+            }
+        }
+        candidates.addAll(launcherActivities)
+        candidates.addAll(otherActivities)
+        return candidates.toList()
+    }
+
+    private fun removeMetaDataElementByName(doc: ParsedAxml, targetMetaName: String) {
+        var idx = 0
+        while (idx < doc.chunks.size) {
+            val chunk = doc.chunks[idx]
+            if (chunk is XmlChunk.StartElement &&
+                doc.strings.getOrNull(chunk.nameIdx) == "meta-data" &&
+                getAttrStringByNameOrResId(doc, chunk, "name", ATTR_NAME) == targetMetaName
+            ) {
+                var depth = 1
+                var endIdx = idx + 1
+                while (endIdx < doc.chunks.size && depth > 0) {
+                    when (doc.chunks[endIdx]) {
+                        is XmlChunk.StartElement -> depth++
+                        is XmlChunk.EndElement -> depth--
+                        else -> Unit
+                    }
+                    if (depth == 0) break
+                    endIdx++
+                }
+                if (endIdx < doc.chunks.size && depth == 0) {
+                    for (k in endIdx downTo idx) {
+                        doc.chunks.removeAt(k)
+                    }
+                    continue
+                }
+            }
+            idx++
+        }
     }
 
     fun inspectPlayQueriesForTest(axmlBytes: ByteArray): Set<String> {
@@ -642,6 +830,13 @@ object AxmlManifestPatcher {
         val app = doc.chunks.filterIsInstance<XmlChunk.StartElement>()
             .firstOrNull { doc.strings.getOrNull(it.nameIdx) == "application" } ?: return "" to ""
         return getStringAttr(doc, app, ATTR_NAME) to getStringAttr(doc, app, ATTR_APP_COMPONENT_FACTORY)
+    }
+
+    fun inspectProviderNamesForTest(axmlBytes: ByteArray): List<String> {
+        val doc = parse(axmlBytes)
+        return doc.chunks.filterIsInstance<XmlChunk.StartElement>()
+            .filter { doc.strings.getOrNull(it.nameIdx) == "provider" }
+            .mapNotNull { elem -> getStringAttr(doc, elem, ATTR_NAME).takeIf { it.isNotBlank() } }
     }
 
     fun buildMinimalManifestForTest(
