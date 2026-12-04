@@ -14,20 +14,81 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Android NDK & CMake
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK r27 & CMake
+      - name: Ensure build tools (cmake, ninja, zip, curl)
+        shell: bash
         run: |
-          sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
+          set -euo pipefail
+          NEED_APT=""
+          command -v cmake >/dev/null 2>&1 || NEED_APT="${NEED_APT} cmake"
+          command -v ninja >/dev/null 2>&1 || NEED_APT="${NEED_APT} ninja-build"
+          command -v zip >/dev/null 2>&1 || NEED_APT="${NEED_APT} zip"
+          command -v unzip >/dev/null 2>&1 || NEED_APT="${NEED_APT} unzip"
+          command -v curl >/dev/null 2>&1 || NEED_APT="${NEED_APT} curl"
+          if [ -n "${NEED_APT}" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ${NEED_APT}
+          fi
 
-      - name: Build libdspro_native.so for all ABIs
+      - name: Resolve or download Android NDK r27c
+        shell: bash
         run: |
-          NDK_HOME="${ANDROID_HOME}/ndk/27.2.12479018"
-          CMAKE_BIN="${ANDROID_HOME}/cmake/3.22.1/bin/cmake"
-          NINJA_BIN="${ANDROID_HOME}/cmake/3.22.1/bin/ninja"
+          set -euo pipefail
+          NDK_HOME=""
+          for base in "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+            if [ -n "${base}" ] && [ -f "${base}/build/cmake/android.toolchain.cmake" ]; then
+              NDK_HOME="${base}"
+              break
+            fi
+          done
+
+          if [ -z "${NDK_HOME}" ]; then
+            for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+              if [ -d "${sdk_root}/ndk" ]; then
+                for ver_dir in $(ls -1d "${sdk_root}/ndk"/27.* "${sdk_root}/ndk"/28.* "${sdk_root}/ndk"/26.* 2>/dev/null | sort -rV || true); do
+                  if [ -f "${ver_dir}/build/cmake/android.toolchain.cmake" ]; then
+                    NDK_HOME="${ver_dir}"
+                    break
+                  fi
+                done
+              fi
+              [ -n "${NDK_HOME}" ] && break
+            done
+          fi
+
+          if [ -z "${NDK_HOME}" ]; then
+            echo "Preinstalled NDK r26+ not found; downloading android-ndk-r27c..."
+            curl -fSL --retry 3 -o "${RUNNER_TEMP}/ndk.zip" \
+              "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip"
+            unzip -q "${RUNNER_TEMP}/ndk.zip" -d "${RUNNER_TEMP}/ndk-extract"
+            rm -f "${RUNNER_TEMP}/ndk.zip"
+            NDK_HOME="${RUNNER_TEMP}/ndk-extract/android-ndk-r27c"
+          fi
+
+          echo "Using NDK_HOME=${NDK_HOME}"
+          test -f "${NDK_HOME}/build/cmake/android.toolchain.cmake"
+          echo "DSPRO_NDK_HOME=${NDK_HOME}" >> "${GITHUB_ENV}"
+
+      - name: Build & verify libdspro_native.so for all ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          CMAKE_BIN="$(command -v cmake)"
+          NINJA_BIN="$(command -v ninja)"
+          for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "/usr/local/lib/android/sdk"; do
+            if [ -d "${sdk_root}/cmake" ]; then
+              found_cmake="$(find "${sdk_root}/cmake" -maxdepth 3 -type f -name cmake 2>/dev/null | head -n 1 || true)"
+              found_ninja="$(find "${sdk_root}/cmake" -maxdepth 3 -type f -name ninja 2>/dev/null | head -n 1 || true)"
+              if [ -n "${found_cmake}" ] && [ -n "${found_ninja}" ]; then
+                CMAKE_BIN="${found_cmake}"
+                NINJA_BIN="${found_ninja}"
+                break
+              fi
+            fi
+          done
+          echo "Using CMAKE_BIN=${CMAKE_BIN} NINJA_BIN=${NINJA_BIN}"
+
           STAGE_DIR="build_native_pack"
-          rm -rf "${STAGE_DIR}"
+          rm -rf "${STAGE_DIR}" dspro-native-pack.zip
           mkdir -p "${STAGE_DIR}/lib"
 
           for ABI in arm64-v8a armeabi-v7a x86_64 x86; do
@@ -35,7 +96,7 @@ jobs:
             rm -rf "${BUILD_DIR}"
             "${CMAKE_BIN}" -S native -B "${BUILD_DIR}" -G Ninja \
               -DCMAKE_MAKE_PROGRAM="${NINJA_BIN}" \
-              -DCMAKE_TOOLCHAIN_FILE="${NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DCMAKE_TOOLCHAIN_FILE="${DSPRO_NDK_HOME}/build/cmake/android.toolchain.cmake" \
               -DANDROID_ABI="${ABI}" \
               -DANDROID_PLATFORM=android-21 \
               -DANDROID_STL=c++_static \
@@ -46,19 +107,39 @@ jobs:
           done
 
           python3 - <<'PYEOF'
-          import hashlib, json, os, time
+          import hashlib, json, os, struct, time
+
+          expected_machines = {
+              "arm64-v8a": 183,
+              "armeabi-v7a": 40,
+              "x86_64": 62,
+              "x86": 3,
+          }
+
           abis = {}
           lib_root = "build_native_pack/lib"
-          for abi in sorted(os.listdir(lib_root)):
+          for abi in sorted(expected_machines.keys()):
               so_path = os.path.join(lib_root, abi, "libdspro_native.so")
-              if os.path.isfile(so_path):
-                  with open(so_path, "rb") as f:
-                      data = f.read()
-                  abis[abi] = {
-                      "file": f"lib/{abi}/libdspro_native.so",
-                      "size": len(data),
-                      "sha256": hashlib.sha256(data).hexdigest(),
-                  }
+              assert os.path.isfile(so_path), f"Missing {so_path}"
+              with open(so_path, "rb") as f:
+                  data = f.read()
+              assert len(data) >= 4096, f"{so_path} unexpectedly small: {len(data)}"
+              assert data[:4] == b"\x7fELF", f"{so_path} missing ELF header"
+              e_type, e_machine = struct.unpack_from("<HH", data, 16)
+              assert e_type == 3, f"{so_path} is not ET_DYN ({e_type})"
+              assert e_machine == expected_machines[abi], (
+                  f"{so_path} e_machine={e_machine}, expected {expected_machines[abi]}"
+              )
+              assert b"JNI_OnLoad" in data, f"{so_path} missing JNI_OnLoad export"
+              assert b"DSPRO_NATIVE_ENGINE_V1" in data, f"{so_path} missing DSPRO_NATIVE_ENGINE_V1 marker"
+              sha = hashlib.sha256(data).hexdigest()
+              abis[abi] = {
+                  "file": f"lib/{abi}/libdspro_native.so",
+                  "size": len(data),
+                  "sha256": sha,
+              }
+              print(f"Verified {abi}: size={len(data)} sha256={sha}")
+
           manifest = {
               "engine": "DSPRO_NATIVE_ENGINE_V1",
               "builtAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -69,11 +150,11 @@ jobs:
           PYEOF
 
           (cd "${STAGE_DIR}" && zip -r ../dspro-native-pack.zip lib manifest.json)
-          sha256sum dspro-native-pack.zip
+          echo "PACK_SHA256=$(sha256sum dspro-native-pack.zip | awk '{print $1}')"
 
-      - name: Upload dspro-native-pack.zip artifact
+      - name: Upload dspro-native-pack artifact
         uses: actions/upload-artifact@v4
         with:
           name: dspro-native-pack
-          path: dspro-native-pack.zip
+          path: build_native_pack
           retention-days: 90

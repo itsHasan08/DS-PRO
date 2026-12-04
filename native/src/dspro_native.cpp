@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -39,7 +40,7 @@ constexpr uint8_t kMaskedArmorKey[32] = {
 
 // Static capability marker verified by DS PRO app when importing or downloading .so files.
 __attribute__((used))
-constexpr char kDsProNativeMarker[] = "DSPRO_NATIVE_ENGINE_V1";
+static const char kDsProNativeMarker[] = "DSPRO_NATIVE_ENGINE_V1";
 
 std::atomic<int> gArmedFlags{0};
 std::atomic<bool> gWatchdogStarted{false};
@@ -542,7 +543,8 @@ jint nativeControl(JNIEnv*, jclass, jint op) {
         return evaluateThreats(gArmedFlags.load(std::memory_order_acquire));
     }
     if (op == 3) {
-        return static_cast<jint>(kDsProNativeMarker[0]);
+        volatile const char* marker = kDsProNativeMarker;
+        return static_cast<jint>(marker[0]);
     }
     return 0;
 }
