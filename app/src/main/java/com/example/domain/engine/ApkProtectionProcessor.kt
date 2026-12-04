@@ -45,6 +45,7 @@ data class ArchiveTransformStats(
     val playQueriesInjected: Boolean = false,
     val captureQueriesInjected: Boolean = false,
     val protectionIdentifierEmbedded: Boolean = false,
+    val injectedNativeAbis: List<String> = emptyList(),
     val inputSizeBytes: Long,
     val outputSizeBytes: Long,
 )
@@ -52,6 +53,7 @@ data class ArchiveTransformStats(
 class ApkProtectionProcessor(
     private val context: Context,
     private val fileStorageService: ApkFileStorageService = ApkFileStorageService(context),
+    private val nativePackRepository: NativePackRepository = NativePackRepository(context),
 ) {
 
     private val workDir: File
@@ -118,6 +120,24 @@ class ApkProtectionProcessor(
             null
         }
 
+        val nativeBinaries = if (config.nativeProtection) {
+            val loaded = nativePackRepository.loadNativeBinaries()
+            if (loaded.isEmpty()) {
+                val msg = "Native C++ Engine (.so) pack is not installed. Import or download the native pack first."
+                steps += ProtectionStepResult(
+                    id = "native_pack",
+                    title = "Native C++ Engine",
+                    status = StepStatus.FAILED,
+                    detail = msg,
+                )
+                onProgress(100, msg, steps.toList())
+                return@withContext ProtectionRunResult(null, 0L, false, msg, steps.toList())
+            }
+            loaded
+        } else {
+            emptyMap()
+        }
+
         workDir.listFiles()?.filter { it.name.startsWith("protected_unsigned_") }?.forEach { it.delete() }
         val outputFile = File(
             workDir,
@@ -140,6 +160,7 @@ class ApkProtectionProcessor(
                 config = config,
                 guardDexBytes = guardDexBytes,
                 coreDexBytes = coreDexBytes,
+                nativeBinaries = nativeBinaries,
                 onStageProgress = { pct, stageLabel ->
                     onProgress(pct, stageLabel, steps.toList())
                 },
@@ -187,7 +208,16 @@ class ApkProtectionProcessor(
             }
         }
 
-        if (config.requiresRuntimeGuard) {
+        if (config.nativeProtection && stats.injectedNativeAbis.isNotEmpty()) {
+            steps += ProtectionStepResult(
+                id = "native_pack",
+                title = "Native C++ Shield",
+                status = StepStatus.SUCCESS,
+                detail = "Injected libdspro_native.so (${stats.injectedNativeAbis.joinToString(", ")}) + native key binding",
+            )
+        }
+
+        if (config.requiresRuntimeGuard || config.nativeProtection) {
             val guards = buildList {
                 if (config.detectRoot) add("Detect Root")
                 if (config.detectDebugger) add("Detect Debugger")
@@ -196,6 +226,7 @@ class ApkProtectionProcessor(
                 if (config.antiTampering) add("Modified Guard(${stats.integrityCount})")
                 if (config.antiDump) add("Anti Dump")
                 if (config.dexIntegrityProtection) add("DEX Integrity(${stats.dexIntegrityCount})")
+                if (config.nativeProtection) add("Native C++ Shield")
             }
             steps += ProtectionStepResult(
                 id = "guard",
@@ -440,6 +471,73 @@ class ApkProtectionProcessor(
             }
         }
 
+        private val NATIVE_SO_ENTRY_REGEX = Regex("""^lib/([^/]+)/([^/]+\.so)$""")
+        private val PRIMARY_REQUIRED_ABIS = setOf("arm64-v8a", "armeabi-v7a")
+
+        private val NATIVE_ARMOR_KEY = byteArrayOf(
+            0x39, 0xA4.toByte(), 0x1F, 0x72,
+            0xC8.toByte(), 0x51, 0x9E.toByte(), 0x06,
+            0x4B, 0xE2.toByte(), 0x87.toByte(), 0x2D,
+            0xF3.toByte(), 0x69, 0x14, 0xBA.toByte(),
+            0x7E, 0x35, 0xD1.toByte(), 0x08,
+            0x62, 0xAF.toByte(), 0x44, 0x90.toByte(),
+            0x1C, 0xEC.toByte(), 0x59, 0x83.toByte(),
+            0x27, 0xC1.toByte(), 0x70, 0xB5.toByte(),
+        )
+
+        fun nativeDeriveMix(challenge: ByteArray, mixSeed: ByteArray, domain: Int = 0xA1): ByteArray {
+            require(challenge.size >= 16 && mixSeed.size >= 16) {
+                "Challenge and mixSeed must be at least 16 bytes."
+            }
+            val cLen = challenge.size
+            val mLen = mixSeed.size
+            val s = IntArray(8)
+            for (i in 0 until 8) {
+                val idx = i * 4
+                val a = (NATIVE_ARMOR_KEY[idx].toInt() and 0xFF) or
+                    ((NATIVE_ARMOR_KEY[idx + 1].toInt() and 0xFF) shl 8) or
+                    ((NATIVE_ARMOR_KEY[idx + 2].toInt() and 0xFF) shl 16) or
+                    ((NATIVE_ARMOR_KEY[idx + 3].toInt() and 0xFF) shl 24)
+                val c = (challenge[idx % cLen].toInt() and 0xFF) or
+                    ((challenge[(idx + 1) % cLen].toInt() and 0xFF) shl 8) or
+                    ((challenge[(idx + 2) % cLen].toInt() and 0xFF) shl 16) or
+                    ((challenge[(idx + 3) % cLen].toInt() and 0xFF) shl 24)
+                val m = (mixSeed[idx % mLen].toInt() and 0xFF) or
+                    ((mixSeed[(idx + 1) % mLen].toInt() and 0xFF) shl 8) or
+                    ((mixSeed[(idx + 2) % mLen].toInt() and 0xFF) shl 16) or
+                    ((mixSeed[(idx + 3) % mLen].toInt() and 0xFF) shl 24)
+                s[i] = a xor
+                    Integer.rotateLeft(c, (i * 5 + 3) and 31) xor
+                    Integer.rotateLeft(m, (i * 7 + 1) and 31) xor
+                    (0x9E3779B9.toInt() * (domain + i + 1))
+            }
+            for (round in 0 until 24) {
+                for (i in 0 until 8) {
+                    val next = s[(i + 1) and 7]
+                    val prev = s[(i + 7) and 7]
+                    s[i] = s[i] + Integer.rotateLeft(next xor prev, (round + i * 3) and 31)
+                    s[i] = s[i] xor (0x85EBCA6B.toInt() * (round + 1))
+                    s[i] = Integer.rotateLeft(s[i], 11)
+                }
+            }
+            val out = ByteArray(32)
+            for (i in 0 until 8) {
+                val w = s[i]
+                out[i * 4 + 0] = (w and 0xFF).toByte()
+                out[i * 4 + 1] = ((w ushr 8) and 0xFF).toByte()
+                out[i * 4 + 2] = ((w ushr 16) and 0xFF).toByte()
+                out[i * 4 + 3] = ((w ushr 24) and 0xFF).toByte()
+            }
+            for (i in 0 until 32) {
+                val cb = challenge[i % cLen].toInt() and 0xFF
+                val sh = i and 7
+                val rotCb = if (sh == 0) cb else (((cb shl sh) or (cb ushr (8 - sh))) and 0xFF)
+                val mb = mixSeed[(i * 3) % mLen].toInt() and 0xFF
+                out[i] = (out[i].toInt() xor rotCb xor mb xor (NATIVE_ARMOR_KEY[i].toInt() and 0xFF)).toByte()
+            }
+            return out
+        }
+
         fun transformApkArchive(
             inputFile: File,
             outputFile: File,
@@ -447,6 +545,7 @@ class ApkProtectionProcessor(
             config: ProtectionConfig,
             guardDexBytes: ByteArray? = null,
             coreDexBytes: ByteArray? = null,
+            nativeBinaries: Map<String, ByteArray> = emptyMap(),
             onStageProgress: ((Int, String) -> Unit)? = null,
         ): ArchiveTransformStats {
             if (config.requiresGuardDex) {
@@ -457,6 +556,11 @@ class ApkProtectionProcessor(
             if (config.requiresCoreDexContainer) {
                 require(coreDexBytes != null && DexPatcher.isValidDex(coreDexBytes)) {
                     "Valid DS PRO core DEX payload is required for DS PRO / String Encryption."
+                }
+            }
+            if (config.nativeProtection) {
+                require(nativeBinaries.isNotEmpty()) {
+                    "Native C++ Engine (.so) pack is required when Native C++ Shield is enabled."
                 }
             }
 
@@ -482,6 +586,8 @@ class ApkProtectionProcessor(
             val collectedDex = mutableListOf<Pair<String, ByteArray>>()
             val deferredDexoptProfiles = mutableListOf<Pair<String, ByteArray>>()
             val encryptedResourceAssets = mutableListOf<VaultAssetEntry>()
+            val existingNativeAbis = linkedSetOf<String>()
+            val injectedNativeAbis = mutableListOf<String>()
             var manifestBytes: ByteArray? = null
             var preservedGuardPolicyBytes: ByteArray? = null
             var preservedResVaultBytes: ByteArray? = null
@@ -542,6 +648,16 @@ class ApkProtectionProcessor(
                                     else -> "Reading archive entries ($processedEntries/$totalEntries)..."
                                 },
                             )
+                        }
+
+                        val soMatch = NATIVE_SO_ENTRY_REGEX.matchEntire(name)
+                        if (soMatch != null) {
+                            val soAbi = soMatch.groupValues[1]
+                            val soFile = soMatch.groupValues[2]
+                            if (config.nativeProtection && soFile == NativePackRepository.NATIVE_LIB_FILENAME) {
+                                continue
+                            }
+                            existingNativeAbis += soAbi
                         }
 
                         if (isV1SignatureEntry(name) ||
@@ -683,12 +799,48 @@ class ApkProtectionProcessor(
                         }
                     }
 
+                    val nativeSoDigestPairs = mutableListOf<String>()
+                    if (config.nativeProtection) {
+                        onStageProgress?.invoke(52, "Injecting 16KB-aligned Native C++ Engine (.so)...")
+                        val targetAbis = if (existingNativeAbis.isNotEmpty()) {
+                            val matched = existingNativeAbis.filter { it in nativeBinaries.keys }
+                            require(matched.isNotEmpty()) {
+                                "APK native ABIs (${existingNativeAbis.joinToString()}) do not match installed Native Pack (${nativeBinaries.keys.joinToString()})."
+                            }
+                            val missingPrimary = existingNativeAbis.filter {
+                                it in PRIMARY_REQUIRED_ABIS && it !in nativeBinaries.keys
+                            }
+                            require(missingPrimary.isEmpty()) {
+                                "Installed Native Pack is missing required ABI(s) present in APK: ${missingPrimary.joinToString()}."
+                            }
+                            matched
+                        } else {
+                            nativeBinaries.keys.sorted()
+                        }
+                        for (abi in targetAbis) {
+                            val soBytes = nativeBinaries[abi] ?: continue
+                            val entryName = "lib/$abi/${NativePackRepository.NATIVE_LIB_FILENAME}"
+                            if (writeZipBytes(countingOut, zipOut, written, entryName, soBytes, keepStored = true)) {
+                                val hex = sha256Hex(soBytes)
+                                injectedNativeAbis += abi
+                                nativeSoDigestPairs += "$abi=$hex"
+                                if (config.antiTampering) {
+                                    integrityLines += "$hex|$entryName"
+                                }
+                            }
+                        }
+                        require(injectedNativeAbis.isNotEmpty()) {
+                            "Failed to inject native protection libraries into APK."
+                        }
+                    }
+                    val nativeSoDigestsSpec = nativeSoDigestPairs.joinToString(",")
+
                     onStageProgress?.invoke(54, "Patching binary AndroidManifest.xml...")
 
                     val rawManifest = manifestBytes ?: rawManifestInitial
 
                     val shouldWriteResourceVault = canMountResourceVault && config.requiresAssetVault && encryptedResourceAssets.isNotEmpty()
-                    val effectiveInjectGuard = config.requiresRuntimeGuard || (!config.requiresCoreDexContainer && shouldWriteResourceVault)
+                    val effectiveInjectGuard = config.requiresRuntimeGuard || config.nativeProtection || (!config.requiresCoreDexContainer && shouldWriteResourceVault)
                     val shouldEmbedIdentifier = config.activeToggleCount > 0
                     val hasTestOnlyFlag = AxmlManifestPatcher.hasTestOnlyTrue(rawManifest)
                     var entryClassCandidates: List<String> = emptyList()
@@ -874,12 +1026,14 @@ class ApkProtectionProcessor(
                             packageName = effectivePackageName,
                             originalAppClass = originalAppClass,
                             originalFactoryClass = originalFactoryClass,
-                            requireGuard = config.requiresRuntimeGuard,
+                            requireGuard = config.requiresRuntimeGuard || config.nativeProtection,
                             antiDumpEnabled = config.antiDump,
                             encryptStrings = config.stringEncryption,
                             dexIntegrityEnabled = config.dexIntegrityProtection,
                             antiTamperingEnabled = config.antiTampering,
                             guardProviderClass = if (effectiveInjectGuard) AxmlManifestPatcher.GUARD_PROVIDER_CLASS else "",
+                            nativeEnabled = config.nativeProtection,
+                            nativeSoDigests = nativeSoDigestsSpec,
                             coreDexSha256 = coreDexSha256,
                             guardDexSha256 = guardDexSha256,
                             manifestSha256 = manifestSha256,
@@ -1017,7 +1171,7 @@ class ApkProtectionProcessor(
                         }
                     }
 
-                    if (config.requiresRuntimeGuard) {
+                    if (config.requiresRuntimeGuard || config.nativeProtection) {
                         onStageProgress?.invoke(85, "Sealing encrypted Runtime Guard policy...")
                         val encryptedPolicyBytes = buildEncryptedGuardPolicy(
                             rng = rng,
@@ -1030,6 +1184,7 @@ class ApkProtectionProcessor(
                             integrityEntries = integrityLines,
                             dexIntegrityEntries = dexIntegrityLines,
                             coreLoaderClass = if (config.requiresCoreDexContainer) CORE_LOADER_CLASS else "NONE",
+                            nativeSoDigests = nativeSoDigestsSpec,
                         )
                         writeZipBytes(countingOut, zipOut, written, guardAssetName, encryptedPolicyBytes, keepStored = true)
                     } else preservedGuardPolicyBytes?.let { existingGuard ->
@@ -1088,6 +1243,7 @@ class ApkProtectionProcessor(
                 playQueriesInjected = playQueriesInjected,
                 captureQueriesInjected = captureQueriesInjected,
                 protectionIdentifierEmbedded = protectionIdentifierEmbedded,
+                injectedNativeAbis = injectedNativeAbis.toList(),
                 inputSizeBytes = inputFile.length(),
                 outputSizeBytes = outputFile.length(),
             )
@@ -1268,6 +1424,8 @@ class ApkProtectionProcessor(
             dexIntegrityEnabled: Boolean,
             antiTamperingEnabled: Boolean = false,
             guardProviderClass: String = "",
+            nativeEnabled: Boolean = false,
+            nativeSoDigests: String = "",
             coreDexSha256: ByteArray,
             guardDexSha256: ByteArray,
             manifestSha256: ByteArray,
@@ -1276,7 +1434,12 @@ class ApkProtectionProcessor(
             dexPayloads: List<ByteArray>,
             onDexProgress: ((Int, Int) -> Unit)? = null,
         ): Pair<ByteArray, Int> {
-            val aesKey = ByteArray(32).also { rng.nextBytes(it) }
+            val rawAesKey = ByteArray(32).also { rng.nextBytes(it) }
+            val aesKey = if (nativeEnabled) {
+                nativeDeriveMix(rawAesKey, mixSeed, 0xA1)
+            } else {
+                rawAesKey.copyOf()
+            }
             val salt = ByteArray(16).also { rng.nextBytes(it) }
             val pepper = ByteArray(32).also { rng.nextBytes(it) }
             val pkgBytes = packageName.toByteArray(Charsets.UTF_8)
@@ -1336,7 +1499,8 @@ class ApkProtectionProcessor(
                 ""
             }
 
-            val aesKeyHex = toLowerHex(aesKey)
+            val aesKeyHex = toLowerHex(rawAesKey)
+            rawAesKey.fill(0)
             val metaPlain = buildString {
                 appendLine(dexPayloads.size)
                 appendLine(originalAppClass)
@@ -1348,7 +1512,9 @@ class ApkProtectionProcessor(
                 appendLine(if (encryptStrings) "S1" else "S0")
                 appendLine(dexPayloadDigests)
                 appendLine(if (antiTamperingEnabled) "M1" else "M0")
-                append(guardProviderClass)
+                appendLine(guardProviderClass)
+                appendLine(if (nativeEnabled) "N1" else "N0")
+                append(nativeSoDigests)
             }.toByteArray(Charsets.UTF_8)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1470,6 +1636,7 @@ class ApkProtectionProcessor(
             integrityEntries: List<String>,
             dexIntegrityEntries: List<String>,
             coreLoaderClass: String = "NONE",
+            nativeSoDigests: String = "",
         ): ByteArray {
             var flags = 0
             if (config.detectRoot) flags = flags or 1
@@ -1479,6 +1646,7 @@ class ApkProtectionProcessor(
             if (config.antiDump) flags = flags or (1 shl 8)
             if (config.dexIntegrityProtection) flags = flags or (1 shl 9)
             if (config.deviceCertificate) flags = flags or (1 shl 10)
+            if (config.nativeProtection) flags = flags or (1 shl 11)
 
             val entries = if (config.antiTampering) integrityEntries else emptyList()
             val dexEntries = if (config.dexIntegrityProtection) dexIntegrityEntries else emptyList()
@@ -1489,6 +1657,9 @@ class ApkProtectionProcessor(
                 entries.forEach { appendLine(it) }
                 appendLine(dexEntries.size)
                 dexEntries.forEach { appendLine(it) }
+                if (config.nativeProtection && nativeSoDigests.isNotBlank()) {
+                    appendLine("NATIVE:$nativeSoDigests")
+                }
             }.toByteArray(Charsets.UTF_8)
 
             val salt = ByteArray(16).also { rng.nextBytes(it) }

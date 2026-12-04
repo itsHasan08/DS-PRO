@@ -35,6 +35,7 @@ data class ProtectionConfig(
     val resourceEncryption: Boolean = false,
     val disableDebuggable: Boolean = false,
     val stripDexDebug: Boolean = false,
+    val nativeProtection: Boolean = false,
 ) {
     val requiresRuntimeGuard: Boolean
         get() = detectRoot ||
@@ -49,7 +50,7 @@ data class ProtectionConfig(
         get() = resourceEncryption || assistEncrypt
 
     val requiresGuardDex: Boolean
-        get() = requiresRuntimeGuard || requiresAssetVault
+        get() = requiresRuntimeGuard || requiresAssetVault || nativeProtection
 
     val requiresCoreDexContainer: Boolean
         get() = dsProDexEncryption || stringEncryption
@@ -70,6 +71,7 @@ data class ProtectionConfig(
             resourceEncryption,
             disableDebuggable,
             stripDexDebug,
+            nativeProtection,
         ).count { it }
 
     fun activeCountFor(section: ProtectionSection): Int = when (section) {
@@ -94,6 +96,16 @@ data class ProtectionConfig(
         ).count { it }
     }
 }
+
+@Immutable
+data class NativePackStatus(
+    val isInstalled: Boolean = false,
+    val abis: List<String> = emptyList(),
+    val totalBytes: Long = 0L,
+    val sourceLabel: String = "",
+    val installedTimestampMs: Long = 0L,
+    val lastDownloadUrl: String = "",
+)
 
 @Immutable
 data class ApkAnalysisResult(

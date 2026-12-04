@@ -48,6 +48,9 @@ public class DsProApplication extends Application {
             if (Build.VERSION.SDK_INT >= 27) {
                 DsProCoreLoader.wipeBuffers(bundle.dexBuffers);
             }
+            if (bundle.metadata.nativeEnabled || DsProNative.isLoaded()) {
+                DsProCoreLoader.eraseInMemoryDexHeadersIfArmed();
+            }
 
             Object factory = null;
             if (Build.VERSION.SDK_INT >= 28 && !bundle.metadata.originalFactoryClass.isEmpty()
@@ -111,6 +114,7 @@ public class DsProApplication extends Application {
     public void onCreate() {
         super.onCreate();
         DsProCoreLoader.ensureRuntimeBound(realApplication != null ? realApplication : this);
+        DsProCoreLoader.eraseInMemoryDexHeadersIfArmed();
         if (realApplication != null) {
             DsProCoreLoader.attachResourcesIfMounted(realApplication);
             bindRealApplicationToSystem(realApplication);

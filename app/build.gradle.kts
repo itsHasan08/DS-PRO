@@ -84,6 +84,9 @@ abstract class BuildGuardDexTask : DefaultTask() {
   abstract val javaSource: RegularFileProperty
 
   @get:InputFiles
+  abstract val guardSources: ConfigurableFileCollection
+
+  @get:InputFiles
   abstract val coreSources: ConfigurableFileCollection
 
   @get:Internal
@@ -118,9 +121,14 @@ abstract class BuildGuardDexTask : DefaultTask() {
     val outDir = outputAssetsDir.get().asFile
     outDir.mkdirs()
 
+    val guardList = guardSources.files
+      .filter { it.isFile && it.extension == "java" }
+      .map { it.absolutePath }
+      .sorted()
+      .ifEmpty { listOf(javaSource.get().asFile.absolutePath) }
     compileDexFromSources(
       name = "guard",
-      sourceFiles = listOf(javaSource.get().asFile.absolutePath),
+      sourceFiles = guardList,
       outputDex = outDir.resolve("ds_pro_guard.dex"),
       platformJar = platformJar,
       d8Bin = d8Bin,
@@ -158,7 +166,7 @@ abstract class BuildGuardDexTask : DefaultTask() {
     val stagedSources = sourceFiles.mapIndexed { idx, rawPath ->
       val srcFile = File(rawPath)
       val rawText = srcFile.readText(Charsets.UTF_8)
-      val helperTarget = if (name == "guard") "_xs" else "DsProCoreLoader._xs"
+      val helperTarget = if (name == "guard") "DsProGuardProvider._xs" else "DsProCoreLoader._xs"
       val transformed = obfuscateAllStringLiterals(rawText, helperTarget, seedBase = (name.hashCode() xor (idx * 997)))
       val destFile = stagedSrcDir.resolve("$idx/${srcFile.name}").apply {
         parentFile?.mkdirs()
@@ -246,6 +254,11 @@ abstract class BuildGuardDexTask : DefaultTask() {
         public int delete(android.net.Uri, java.lang.String, java.lang.String[]);
         public int update(android.net.Uri, android.content.ContentValues, java.lang.String, java.lang.String[]);
       }
+      -keep class com.dspro.guard.DsProGuardNative {
+        public static native int _na(int, java.lang.String, int);
+        public static native byte[] _nb(byte[], byte[], int);
+        public static native int _nc(int);
+      }
       -keepclassmembers class * {
         static byte[] _g*();
         static byte[] _r*();
@@ -279,6 +292,11 @@ abstract class BuildGuardDexTask : DefaultTask() {
         public android.content.BroadcastReceiver instantiateReceiver(java.lang.ClassLoader, java.lang.String, android.content.Intent);
         public android.app.Service instantiateService(java.lang.ClassLoader, java.lang.String, android.content.Intent);
         public android.content.ContentProvider instantiateProvider(java.lang.ClassLoader, java.lang.String);
+      }
+      -keep class com.dspro.core.DsProNative {
+        public static native int _na(int, java.lang.String, int);
+        public static native byte[] _nb(byte[], byte[], int);
+        public static native int _nc(int);
       }
       -keepclassmembers class * {
         static byte[] _k*();
@@ -503,6 +521,7 @@ androidComponents {
     val capName = variant.name.replaceFirstChar { it.uppercase() }
     val buildGuardTask = tasks.register<BuildGuardDexTask>("build${capName}GuardDex") {
       javaSource.set(layout.projectDirectory.file("src/main/guard/com/dspro/guard/DsProGuardProvider.java"))
+      guardSources.from(fileTree("src/main/guard") { include("**/*.java") })
       coreSources.from(fileTree("src/main/core") { include("**/*.java") })
       sdkDirectory.set(androidComponents.sdkComponents.sdkDirectory)
       outputAssetsDir.set(layout.buildDirectory.dir("generated/dspro_guard_assets/${variant.name}"))

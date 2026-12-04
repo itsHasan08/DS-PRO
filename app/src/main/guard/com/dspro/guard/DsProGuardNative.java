@@ -1,0 +1,121 @@
+package com.dspro.guard;
+
+import android.content.Context;
+import android.content.pm.ApplicationInfo;
+import android.os.Build;
+import android.os.Process;
+import java.io.File;
+
+public final class DsProGuardNative {
+
+    private static volatile boolean loaded = false;
+
+    public static native int _na(int flags, String apkPath, int op);
+
+    public static native byte[] _nb(byte[] challenge, byte[] mixSeed, int domain);
+
+    public static native int _nc(int op);
+
+    static boolean isLoaded() {
+        return loaded;
+    }
+
+    static synchronized boolean tryLoad(String apkPath, Context context) {
+        if (loaded) {
+            return true;
+        }
+        try {
+            System.loadLibrary("dspro_native");
+            loaded = true;
+            return true;
+        } catch (Throwable ignored) {
+        }
+        if (context != null) {
+            try {
+                ApplicationInfo ai = context.getApplicationInfo();
+                if (ai != null && ai.nativeLibraryDir != null) {
+                    File f = new File(ai.nativeLibraryDir, "libdspro_native.so");
+                    if (f.isFile()) {
+                        System.load(f.getAbsolutePath());
+                        loaded = true;
+                        return true;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (apkPath != null && !apkPath.isEmpty()) {
+            try {
+                final String[] abis = (Build.VERSION.SDK_INT >= 23)
+                    ? (Process.is64Bit() ? Build.SUPPORTED_64_BIT_ABIS : Build.SUPPORTED_32_BIT_ABIS)
+                    : Build.SUPPORTED_ABIS;
+                if (abis != null) {
+                    for (String abi : abis) {
+                        if (abi == null || abi.isEmpty()) continue;
+                        try {
+                            System.load(apkPath + "!/lib/" + abi + "/libdspro_native.so");
+                            loaded = true;
+                            return true;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+                File apkFile = new File(apkPath);
+                File parent = apkFile.getParentFile();
+                if (parent != null) {
+                    File libDir = new File(parent, "lib");
+                    if (libDir.isDirectory()) {
+                        File[] children = libDir.listFiles();
+                        if (children != null) {
+                            for (File sub : children) {
+                                File candidate = new File(sub, "libdspro_native.so");
+                                if (candidate.isFile()) {
+                                    System.load(candidate.getAbsolutePath());
+                                    loaded = true;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
+    }
+
+    static void armAndCheck(boolean requireNative, int flags, String apkPath, Context context) {
+        boolean ok = tryLoad(apkPath, context);
+        if (!ok) {
+            if (requireNative) {
+                throw new SecurityException("Security check: Native shield missing");
+            }
+            return;
+        }
+        int status = _na(flags, apkPath != null ? apkPath : "", 1);
+        if (status != 0) {
+            throw new SecurityException("Security check: Native guard blocked (#" + status + ")");
+        }
+    }
+
+    static int pollNativeStatus() {
+        if (!loaded) {
+            return 0;
+        }
+        try {
+            return _nc(2);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
+    static void eraseMemoryDexHeaders() {
+        if (!loaded) {
+            return;
+        }
+        try {
+            _nc(1);
+        } catch (Throwable ignored) {
+        }
+    }
+}

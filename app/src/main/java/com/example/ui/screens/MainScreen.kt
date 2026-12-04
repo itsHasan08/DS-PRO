@@ -31,22 +31,31 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults.Indicator
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
@@ -61,11 +70,14 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.domain.engine.formatBytes
 import com.example.domain.model.ApkAnalysisResult
+import com.example.domain.model.NativePackStatus
 import com.example.domain.model.ProtectionConfig
 import com.example.domain.model.ProtectionFeatureInfo
 import com.example.domain.model.ProtectionSection
@@ -116,6 +128,13 @@ private data class MainChromeState(
     val isRefreshing: Boolean,
     val config: ProtectionConfig,
     val isStartEnabled: Boolean,
+    val nativePackStatus: NativePackStatus,
+    val isImportingNativePack: Boolean,
+    val isDownloadingNativePack: Boolean,
+    val nativeDownloadProgress: Int,
+    val nativeDownloadDetail: String?,
+    val nativePackError: String?,
+    val isProcessing: Boolean,
 )
 
 @Immutable
@@ -143,6 +162,13 @@ fun MainScreen(
                     isRefreshing = state.isRefreshing,
                     config = state.config,
                     isStartEnabled = state.isStartEnabled,
+                    nativePackStatus = state.nativePackStatus,
+                    isImportingNativePack = state.isImportingNativePack,
+                    isDownloadingNativePack = state.isDownloadingNativePack,
+                    nativeDownloadProgress = state.nativeDownloadProgress,
+                    nativeDownloadDetail = state.nativeDownloadDetail,
+                    nativePackError = state.nativePackError,
+                    isProcessing = state.isProcessing,
                 )
             }
             .distinctUntilChanged()
@@ -156,12 +182,20 @@ fun MainScreen(
             isRefreshing = viewModel.uiState.value.isRefreshing,
             config = viewModel.uiState.value.config,
             isStartEnabled = viewModel.uiState.value.isStartEnabled,
+            nativePackStatus = viewModel.uiState.value.nativePackStatus,
+            isImportingNativePack = viewModel.uiState.value.isImportingNativePack,
+            isDownloadingNativePack = viewModel.uiState.value.isDownloadingNativePack,
+            nativeDownloadProgress = viewModel.uiState.value.nativeDownloadProgress,
+            nativeDownloadDetail = viewModel.uiState.value.nativeDownloadDetail,
+            nativePackError = viewModel.uiState.value.nativePackError,
+            isProcessing = viewModel.uiState.value.isProcessing,
         ),
     )
 
     val snackbarHostState = remember { SnackbarHostState() }
     var activeInfoDialog by remember { mutableStateOf<Pair<ProtectionFeatureInfo, Boolean>?>(null) }
     var showDeveloperInfo by remember { mutableStateOf(false) }
+    var showNativeDownloadDialog by remember { mutableStateOf(false) }
     val pullToRefreshState = rememberPullToRefreshState()
     val gridState = rememberLazyGridState()
 
@@ -170,6 +204,14 @@ fun MainScreen(
     ) { uri ->
         if (uri != null) {
             viewModel.onApkUriSelected(uri)
+        }
+    }
+
+    val nativePackPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importNativePack(uri)
         }
     }
 
@@ -187,6 +229,18 @@ fun MainScreen(
         {
             apkPickerLauncher.launch(
                 arrayOf(
+                    "application/vnd.android.package-archive",
+                    "application/octet-stream",
+                    "*/*",
+                ),
+            )
+        }
+    }
+    val onOpenNativePackPicker = remember(nativePackPickerLauncher) {
+        {
+            nativePackPickerLauncher.launch(
+                arrayOf(
+                    "application/zip",
                     "application/vnd.android.package-archive",
                     "application/octet-stream",
                     "*/*",
@@ -223,6 +277,17 @@ fun MainScreen(
 
     if (showDeveloperInfo) {
         DeveloperInfoDialog(onDismiss = { showDeveloperInfo = false })
+    }
+
+    if (showNativeDownloadDialog) {
+        NativePackDownloadDialog(
+            initialUrl = chrome.nativePackStatus.lastDownloadUrl,
+            onDismiss = { showNativeDownloadDialog = false },
+            onConfirmDownload = { url, sha ->
+                showNativeDownloadDialog = false
+                viewModel.downloadNativePack(url, sha)
+            },
+        )
     }
 
     val cfg = chrome.config
@@ -282,6 +347,31 @@ fun MainScreen(
                                 isLoadingApk = chrome.isLoadingApk,
                                 apkError = chrome.apkError,
                                 onSelectApkClick = onOpenApkPicker,
+                            )
+                        }
+
+                        // 1b. Native C++ Engine (.so) Import / Download + Shield Switch (Full Span)
+                        item(
+                            key = "native_engine_card",
+                            span = { GridItemSpan(maxLineSpan) },
+                            contentType = { "native_card" },
+                        ) {
+                            NativeEngineSectionCard(
+                                status = chrome.nativePackStatus,
+                                isImporting = chrome.isImportingNativePack,
+                                isDownloading = chrome.isDownloadingNativePack,
+                                downloadProgress = chrome.nativeDownloadProgress,
+                                downloadDetail = chrome.nativeDownloadDetail,
+                                errorMessage = chrome.nativePackError,
+                                isBusy = chrome.isProcessing,
+                                nativeShieldEnabled = cfg.nativeProtection,
+                                onImportClick = onOpenNativePackPicker,
+                                onDownloadClick = { showNativeDownloadDialog = true },
+                                onClearClick = { viewModel.clearNativePack() },
+                                onToggleNativeShield = { viewModel.toggleNativeProtection(it) },
+                                onShowInfoClick = {
+                                    activeInfoDialog = INFO_NATIVE_SHIELD to cfg.nativeProtection
+                                },
                             )
                         }
 
@@ -806,6 +896,300 @@ private val INFO_STRIP_DEX_DEBUG = ProtectionFeatureInfo(
         "Makes decompiled code much harder to understand without slowing the app",
     ),
 )
+
+private val INFO_NATIVE_SHIELD = ProtectionFeatureInfo(
+    id = "native_protection",
+    title = "Native C++ Shield",
+    fullName = "Native C++ (.so) Memory DEX Erasure & Key Binding",
+    summary = "Embeds libdspro_native.so to wipe InMemoryDexClassLoader headers in RAM and lock DEX decryption keys to verified native execution.",
+    protections = listOf(
+        "Erases anonymous/memfd DEX magic headers right after ART maps protected classes",
+        "Derives AES-256 DEX decryption keys inside C++ and poisons keys under Frida/ptrace",
+        "Runs a continuous C++ background watchdog with prctl(PR_SET_DUMPABLE, 0)",
+        "Verifies SHA-256 digests of every injected lib/<abi>/libdspro_native.so binary",
+    ),
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NativeEngineSectionCard(
+    status: NativePackStatus,
+    isImporting: Boolean,
+    isDownloading: Boolean,
+    downloadProgress: Int,
+    downloadDetail: String?,
+    errorMessage: String?,
+    isBusy: Boolean,
+    nativeShieldEnabled: Boolean,
+    onImportClick: () -> Unit,
+    onDownloadClick: () -> Unit,
+    onClearClick: () -> Unit,
+    onToggleNativeShield: (Boolean) -> Unit,
+    onShowInfoClick: () -> Unit,
+) {
+    val busy = isBusy || isImporting || isDownloading
+    SectionCard(
+        title = stringResource(R.string.native_engine_title),
+        icon = Icons.Filled.Memory,
+        accentColor = TealAccent,
+        accentTint = TealTint,
+        headerAction = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                StatusPill(
+                    text = if (status.isInstalled) "Installed" else "Not Installed",
+                    containerColor = if (status.isInstalled) SuccessTint else WarningTint,
+                    contentColor = if (status.isInstalled) SuccessEmerald else WarningAmber,
+                )
+                if (status.isInstalled) {
+                    IconButton(
+                        onClick = onClearClick,
+                        enabled = !busy,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("clear_native_pack_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.DeleteOutline,
+                            contentDescription = stringResource(R.string.cd_clear_native_pack),
+                            tint = ErrorRed,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
+                }
+            }
+        },
+    ) {
+        if (status.isInstalled) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                status.abis.forEach { abi ->
+                    StatusPill(
+                        text = abi,
+                        containerColor = TealTint,
+                        contentColor = TealAccent,
+                    )
+                }
+                StatusPill(
+                    text = formatBytes(status.totalBytes),
+                    containerColor = PureWhite,
+                    contentColor = CharcoalText,
+                )
+            }
+            if (status.sourceLabel.isNotBlank()) {
+                Text(
+                    text = "Source: ${status.sourceLabel}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CharcoalText.copy(alpha = 0.72f),
+                )
+            }
+        } else {
+            Text(
+                text = "Import dspro-native-pack.zip, an APK with native libs, a single .so file, or download via HTTPS to enable native DEX header wiping and C++ key binding.",
+                style = MaterialTheme.typography.bodySmall,
+                color = CharcoalText.copy(alpha = 0.78f),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            androidx.compose.material3.OutlinedButton(
+                onClick = onImportClick,
+                enabled = !busy,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("import_native_pack_button"),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, TealAccent.copy(alpha = 0.55f)),
+            ) {
+                Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(17.dp), tint = TealAccent)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.import_native_pack),
+                    color = TealAccent,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+            Button(
+                onClick = onDownloadClick,
+                enabled = !busy,
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("download_native_pack_button"),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = TealAccent,
+                    contentColor = PureWhite,
+                ),
+            ) {
+                Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = stringResource(R.string.download_native_pack),
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        if (isImporting || isDownloading) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (isDownloading) {
+                    LinearProgressIndicator(
+                        progress = { (downloadProgress.coerceIn(0, 100) / 100f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = TealAccent,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = TealAccent,
+                    )
+                }
+                Text(
+                    text = downloadDetail ?: if (isImporting) "Validating ELF & JNI_OnLoad..." else "Downloading...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TealAccent,
+                )
+            }
+        }
+
+        if (errorMessage != null) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = ErrorTint,
+                border = BorderStroke(1.dp, ErrorRed.copy(alpha = 0.35f)),
+            ) {
+                Text(
+                    text = errorMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = ErrorRed,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+
+        GridToggleTile(
+            title = INFO_NATIVE_SHIELD.title,
+            checked = nativeShieldEnabled,
+            onCheckedChange = onToggleNativeShield,
+            onInfoClick = onShowInfoClick,
+            testTag = "switch_native_protection",
+            accentColor = TealAccent,
+            accentTint = TealTint,
+        )
+    }
+}
+
+@Composable
+private fun NativePackDownloadDialog(
+    initialUrl: String,
+    onDismiss: () -> Unit,
+    onConfirmDownload: (String, String?) -> Unit,
+) {
+    var urlInput by remember(initialUrl) { mutableStateOf(initialUrl) }
+    var shaInput by remember { mutableStateOf("") }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = PureWhite,
+        title = {
+            Text(
+                text = "Download Native C++ Pack",
+                style = MaterialTheme.typography.titleMedium,
+                color = CharcoalText,
+                fontWeight = FontWeight.Bold,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Enter an HTTPS URL pointing to dspro-native-pack.zip (from GitHub Releases / Actions) or a single .so file.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = CharcoalText.copy(alpha = 0.78f),
+                )
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = {
+                        urlInput = it
+                        validationError = null
+                    },
+                    label = { Text("HTTPS URL") },
+                    placeholder = { Text("https://github.com/.../dspro-native-pack.zip") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("native_download_url_input"),
+                )
+                OutlinedTextField(
+                    value = shaInput,
+                    onValueChange = {
+                        shaInput = it
+                        validationError = null
+                    },
+                    label = { Text("Expected SHA-256 (optional)") },
+                    placeholder = { Text("64-char hex digest") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("native_download_sha_input"),
+                )
+                validationError?.let { err ->
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ErrorRed,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val trimmedUrl = urlInput.trim()
+                    val trimmedSha = shaInput.trim().lowercase()
+                    when {
+                        !trimmedUrl.startsWith("https://", ignoreCase = true) -> {
+                            validationError = "URL must start with https://"
+                        }
+                        trimmedSha.isNotEmpty() && !trimmedSha.matches(Regex("^[0-9a-f]{64}$")) -> {
+                            validationError = "SHA-256 must be 64 hex characters."
+                        }
+                        else -> onConfirmDownload(trimmedUrl, trimmedSha.ifEmpty { null })
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = TealAccent, contentColor = PureWhite),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("confirm_native_download_button"),
+            ) {
+                Text("Download")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) {
+                Text("Cancel")
+            }
+        },
+    )
+}
 
 private fun buildRuntimeDescriptors(vm: MainViewModel): List<ToggleDescriptor> = listOf(
     ToggleDescriptor(INFO_DETECT_ROOT, "switch_detect_root", { it.detectRoot }) { v -> vm.updateConfig { it.copy(detectRoot = v) } },

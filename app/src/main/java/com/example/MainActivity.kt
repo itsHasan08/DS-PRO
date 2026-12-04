@@ -17,6 +17,7 @@ import androidx.core.view.WindowCompat
 import com.example.domain.engine.ApkAnalyzerEngine
 import com.example.domain.engine.ApkFileStorageService
 import com.example.domain.engine.ApkProtectionProcessor
+import com.example.domain.engine.NativePackRepository
 import com.example.ui.screens.MainScreen
 import com.example.ui.theme.DsProTheme
 import com.example.ui.viewmodel.MainViewModel
@@ -27,9 +28,11 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels {
         val appContext = applicationContext
         val storageService = ApkFileStorageService(appContext)
+        val nativePackRepository = NativePackRepository(appContext)
         MainViewModel.Factory(
             analyzerEngine = ApkAnalyzerEngine(appContext),
-            protectionProcessor = ApkProtectionProcessor(appContext, storageService),
+            protectionProcessor = ApkProtectionProcessor(appContext, storageService, nativePackRepository),
+            nativePackRepository = nativePackRepository,
         )
     }
 

@@ -102,6 +102,8 @@ final class DsProCoreLoader {
         final String[] dexPayloadDigests;
         final boolean antiTamperingEnabled;
         final String guardProviderClass;
+        final boolean nativeEnabled;
+        final String nativeSoDigests;
 
         CoreMetadata(
             int dexCount,
@@ -114,6 +116,34 @@ final class DsProCoreLoader {
             boolean antiTamperingEnabled,
             String guardProviderClass
         ) {
+            this(
+                dexCount,
+                originalAppClass,
+                originalFactoryClass,
+                requireGuard,
+                antiDumpEnabled,
+                stringEncryptionEnabled,
+                dexPayloadDigests,
+                antiTamperingEnabled,
+                guardProviderClass,
+                false,
+                ""
+            );
+        }
+
+        CoreMetadata(
+            int dexCount,
+            String originalAppClass,
+            String originalFactoryClass,
+            boolean requireGuard,
+            boolean antiDumpEnabled,
+            boolean stringEncryptionEnabled,
+            String[] dexPayloadDigests,
+            boolean antiTamperingEnabled,
+            String guardProviderClass,
+            boolean nativeEnabled,
+            String nativeSoDigests
+        ) {
             this.dexCount = dexCount;
             this.originalAppClass = originalAppClass;
             this.originalFactoryClass = originalFactoryClass;
@@ -125,6 +155,8 @@ final class DsProCoreLoader {
             this.guardProviderClass = (guardProviderClass != null && !guardProviderClass.isEmpty())
                 ? guardProviderClass
                 : DEFAULT_GUARD_PROVIDER_NAME;
+            this.nativeEnabled = nativeEnabled;
+            this.nativeSoDigests = nativeSoDigests != null ? nativeSoDigests : "";
         }
     }
 
@@ -247,6 +279,13 @@ final class DsProCoreLoader {
 
     static boolean isCoreWatchdogStarted() {
         return coreWatchdogStarted;
+    }
+
+    static void eraseInMemoryDexHeadersIfArmed() {
+        CoreMetadata meta = cachedMetadata;
+        if ((meta != null && meta.nativeEnabled) || DsProNative.isLoaded()) {
+            DsProNative.eraseMemoryDexHeaders();
+        }
     }
 
     static boolean isInitializedFor(String packageName) {
@@ -979,6 +1018,8 @@ final class DsProCoreLoader {
                 String guardProviderClass = lines.length >= 11 && !lines[10].trim().isEmpty()
                     ? lines[10].trim()
                     : DEFAULT_GUARD_PROVIDER_NAME;
+                boolean nativeEnabled = lines.length >= 12 && /*O*/"N1"/*O*/.equals(lines[11].trim());
+                String nativeSoDigests = lines.length >= 13 ? lines[12].trim() : "";
 
                 if (antiTamperingEnabled) {
                     Context resolvedCtx = (context != null) ? context : tryResolveCurrentApplication();
@@ -990,6 +1031,17 @@ final class DsProCoreLoader {
                 if (requireGuard && !hasGuardAsset) {
                     throw new SecurityException(/*O*/"Security check: Guard policy missing"/*O*/);
                 }
+                if (nativeEnabled) {
+                    verifyNativeLibrariesInZip(zip, nativeSoDigests);
+                    int nativeFlags = (antiDumpEnabled ? 256 : 0)
+                        | (antiTamperingEnabled ? 64 : 0)
+                        | 16;
+                    Context resolvedCtx = (context != null) ? context : tryResolveCurrentApplication();
+                    DsProNative.armAndCheck(true, nativeFlags, apkPath, resolvedCtx);
+                    byte[] mixedKey = DsProNative.mixKey(aesKey, mixSeed, 0xA1);
+                    wipe(aesKey);
+                    aesKey = mixedKey;
+                }
 
                 CoreMetadata meta = new CoreMetadata(
                     dexCount,
@@ -1000,7 +1052,9 @@ final class DsProCoreLoader {
                     encryptStrings,
                     expectedDigests,
                     antiTamperingEnabled,
-                    guardProviderClass
+                    guardProviderClass,
+                    nativeEnabled,
+                    nativeSoDigests
                 );
 
                 final ByteBuffer[] buffers = new ByteBuffer[dexCount];
@@ -1360,6 +1414,34 @@ final class DsProCoreLoader {
             if (!expectedSha256Hex.equalsIgnoreCase(actualHex)) {
                 throw new SecurityException(/*O*/"Security check: DEX integrity verification failed"/*O*/);
             }
+        }
+    }
+
+    private static void verifyNativeLibrariesInZip(ZipFile zip, String digestsSpec) throws Exception {
+        if (digestsSpec == null || digestsSpec.trim().isEmpty()) {
+            throw new SecurityException(/*O*/"Security check: Native digest policy missing"/*O*/);
+        }
+        String[] pairs = digestsSpec.split(",");
+        int verified = 0;
+        for (String pair : pairs) {
+            String trimmed = pair.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int eq = trimmed.indexOf('=');
+            if (eq <= 0 || eq >= trimmed.length() - 1) {
+                throw new SecurityException(/*O*/"Security check: Invalid native digest policy"/*O*/);
+            }
+            String abi = trimmed.substring(0, eq).trim();
+            String expectedHex = trimmed.substring(eq + 1).trim();
+            String actualHex = toLowerHex(sha256ZipEntry(zip, "lib/" + abi + "/libdspro_native.so"));
+            if (!expectedHex.equalsIgnoreCase(actualHex)) {
+                throw new SecurityException(/*O*/"Security check: Native shield tampered"/*O*/);
+            }
+            verified++;
+        }
+        if (verified == 0) {
+            throw new SecurityException(/*O*/"Security check: Native digest policy empty"/*O*/);
         }
     }
 

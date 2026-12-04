@@ -115,6 +115,7 @@ public final class DsProGuardProvider extends ContentProvider {
     private static final int FLAG_ANTI_DUMP = 1 << 8;
     private static final int FLAG_DEX_INTEGRITY = 1 << 9;
     private static final int FLAG_DEVICE_CERTIFICATE = 1 << 10;
+    private static final int FLAG_NATIVE_PROTECTION = 1 << 11;
 
     private static final String POLICY_ASSET = /*O*/"dspro_guard.bin"/*O*/;
     private static final String RESOURCE_VAULT_FILE = /*O*/"dspro_res.bin"/*O*/;
@@ -273,15 +274,18 @@ public final class DsProGuardProvider extends ContentProvider {
         final int flags;
         final List<String> integrityEntries;
         final List<String> dexIntegrityEntries;
+        final String nativeDigestsSpec;
 
         GuardPolicy(
             int flags,
             List<String> integrityEntries,
-            List<String> dexIntegrityEntries
+            List<String> dexIntegrityEntries,
+            String nativeDigestsSpec
         ) {
             this.flags = flags;
             this.integrityEntries = integrityEntries;
             this.dexIntegrityEntries = dexIntegrityEntries;
+            this.nativeDigestsSpec = nativeDigestsSpec != null ? nativeDigestsSpec : "";
         }
 
         boolean has(int flag) {
@@ -791,6 +795,12 @@ public final class DsProGuardProvider extends ContentProvider {
                 hardKillOnThreat(captureFailure);
             }
         }
+        if (policy.has(FLAG_NATIVE_PROTECTION)) {
+            DsProGuardNative.armAndCheck(true, policy.flags, context.getPackageCodePath(), context);
+            if (policy.has(FLAG_ANTI_DUMP) || DsProGuardNative.isLoaded()) {
+                DsProGuardNative.eraseMemoryDexHeaders();
+            }
+        }
     }
 
     private static synchronized void startLiveWatchdog(final Context appContext, final GuardPolicy policy) {
@@ -867,6 +877,21 @@ public final class DsProGuardProvider extends ContentProvider {
                             boolean deepScan = (cycle == 0) || (cycle % 8 == 0);
                             if (isMemoryDumpDetected(appContext, deepScan)) {
                                 triggerMainCrash(mainHandler, /*O*/"Runtime memory / DEX dump blocked"/*O*/);
+                                return;
+                            }
+                        }
+                        if (policy.has(FLAG_NATIVE_PROTECTION)) {
+                            if (cycle == 0 || (cycle % 20 == 0)) {
+                                if (!verifyNativeLibrariesIntact(appContext, policy.nativeDigestsSpec)) {
+                                    hardKillOnThreat(/*O*/"Native shield tampered"/*O*/);
+                                    return;
+                                }
+                            }
+                            if (cycle == 0 || (cycle % 4 == 0)) {
+                                DsProGuardNative.eraseMemoryDexHeaders();
+                            }
+                            if (DsProGuardNative.pollNativeStatus() != 0) {
+                                hardKillOnThreat(/*O*/"Native runtime threat blocked"/*O*/);
                                 return;
                             }
                         }
@@ -1107,6 +1132,7 @@ public final class DsProGuardProvider extends ContentProvider {
             }
             int dexCountIdx = 3 + integrityCount;
             List<String> dexIntegrityEntries = Collections.emptyList();
+            int extraStartIdx = dexCountIdx;
             if (dexCountIdx < lines.length && !lines[dexCountIdx].trim().isEmpty()) {
                 int dexIntegrityCount = Integer.parseInt(lines[dexCountIdx].trim());
                 List<String> parsedDex = new ArrayList<>(Math.max(0, dexIntegrityCount));
@@ -1117,11 +1143,21 @@ public final class DsProGuardProvider extends ContentProvider {
                     }
                 }
                 dexIntegrityEntries = Collections.unmodifiableList(parsedDex);
+                extraStartIdx = dexCountIdx + 1 + Math.max(0, dexIntegrityCount);
+            }
+            String nativeDigestsSpec = "";
+            for (int idx = extraStartIdx; idx < lines.length; idx++) {
+                String row = lines[idx].trim();
+                if (row.startsWith(/*O*/"NATIVE:"/*O*/)) {
+                    nativeDigestsSpec = row.substring(7).trim();
+                    break;
+                }
             }
             return new GuardPolicy(
                 flags,
                 Collections.unmodifiableList(integrityEntries),
-                dexIntegrityEntries
+                dexIntegrityEntries,
+                nativeDigestsSpec
             );
         } catch (SecurityException se) {
             throw se;
@@ -2268,6 +2304,40 @@ public final class DsProGuardProvider extends ContentProvider {
                 if ((expectedDexCount > 0 && apkDexCount != expectedDexCount) || apkSoCount != expectedSoCount) {
                     return false;
                 }
+            }
+            return verified > 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static boolean verifyNativeLibrariesIntact(Context context, String digestsSpec) {
+        if (digestsSpec == null || digestsSpec.trim().isEmpty()) {
+            return false;
+        }
+        try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
+            String[] pairs = digestsSpec.split(",");
+            int verified = 0;
+            for (String pair : pairs) {
+                String trimmed = pair.trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                int eq = trimmed.indexOf('=');
+                if (eq <= 0 || eq >= trimmed.length() - 1) {
+                    return false;
+                }
+                String abi = trimmed.substring(0, eq).trim();
+                String expectedHex = trimmed.substring(eq + 1).trim();
+                ZipEntry entry = apkZip.getEntry("lib/" + abi + "/libdspro_native.so");
+                if (entry == null) {
+                    return false;
+                }
+                String actualHex = sha256Entry(apkZip, entry);
+                if (!expectedHex.equalsIgnoreCase(actualHex)) {
+                    return false;
+                }
+                verified++;
             }
             return verified > 0;
         } catch (Throwable t) {

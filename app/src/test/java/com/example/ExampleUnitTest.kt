@@ -5,6 +5,7 @@ import com.example.domain.engine.ApkProtectionProcessor
 import com.example.domain.engine.AxmlManifestPatcher
 import com.example.domain.engine.AxmlPatchOptions
 import com.example.domain.engine.DexPatcher
+import com.example.domain.engine.NativePackRepository
 import com.example.domain.engine.formatBytes
 import com.example.domain.model.ApkAnalysisResult
 import com.example.domain.model.ProtectionConfig
@@ -424,9 +425,15 @@ class ExampleUnitTest {
                 val lines = metaPlain.split("\n")
                 val dexCount = lines[0].trim().toInt()
                 val aesKeyHex = lines[3].trim()
-                val aesKey = ByteArray(aesKeyHex.length / 2) { i ->
+                val rawAesKey = ByteArray(aesKeyHex.length / 2) { i ->
                     ((Character.digit(aesKeyHex[i * 2], 16) shl 4) +
                         Character.digit(aesKeyHex[i * 2 + 1], 16)).toByte()
+                }
+                val isNativeBound = lines.size >= 12 && lines[11].trim() == "N1"
+                val aesKey = if (isNativeBound) {
+                    ApkProtectionProcessor.nativeDeriveMix(rawAesKey, seeds.mixSeed, 0xA1)
+                } else {
+                    rawAesKey
                 }
                 val isCompressed = lines.size >= 6 && lines[5].trim() == "Z1"
                 val expectedDigests = if (lines.size >= 9 && lines[8].trim().isNotEmpty()) {
@@ -680,10 +687,11 @@ class ExampleUnitTest {
             resourceEncryption = true,
             disableDebuggable = true,
             stripDexDebug = true,
+            nativeProtection = true,
         )
         assertEquals(8, allOn.activeCountFor(ProtectionSection.RUNTIME_GUARD))
         assertEquals(6, allOn.activeCountFor(ProtectionSection.BINARY_HARDENING))
-        assertEquals(14, allOn.activeToggleCount)
+        assertEquals(15, allOn.activeToggleCount)
         assertTrue(allOn.requiresRuntimeGuard)
         assertTrue(allOn.requiresGuardDex)
         assertTrue(allOn.requiresCoreDexContainer)
@@ -691,6 +699,8 @@ class ExampleUnitTest {
         assertTrue(ProtectionConfig(assistEncrypt = true).requiresGuardDex)
         assertTrue(ProtectionConfig(deviceCertificate = true).requiresRuntimeGuard)
         assertTrue(ProtectionConfig(deviceCertificate = true).requiresGuardDex)
+        assertFalse(ProtectionConfig(nativeProtection = true).requiresRuntimeGuard)
+        assertTrue(ProtectionConfig(nativeProtection = true).requiresGuardDex)
     }
 
     @Test
@@ -2761,6 +2771,7 @@ class ExampleUnitTest {
                 "DsProComponentFactory" to "Ca1234567890abcdefghi",
                 "DsProCoreLoader" to "Ea1234567890abc",
                 "DsProHostClassLoader" to "Ga1234567890abcdefgh",
+                "DsProNative" to "Ia123456789",
                 "ResourceBridgeClassLoader" to "ResourceD1234567890abcdef",
             ),
         )
@@ -2768,7 +2779,8 @@ class ExampleUnitTest {
             guardBytes,
             linkedMapOf(
                 "com/dspro/guard/" to "com/wvbnm/kpqrt/",
-                "DsProGuardProvider" to "A1234567890abcdefg",
+                "DsProGuardNative" to "A1234567890abcde",
+                "DsProGuardProvider" to "B1234567890abcdefg",
             ),
         )
         assertTrue(DexPatcher.isValidDex(renamedCore))
@@ -3144,6 +3156,304 @@ class ExampleUnitTest {
                 assertArrayEquals(secretJson, vault["assets/config.json"])
                 assertArrayEquals(extensionlessDat, vault["assets/raw_blob"])
             }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun buildSyntheticNativeSo(
+        eMachine: Int,
+        includeOnLoad: Boolean = true,
+        includeMarker: Boolean = true,
+        seedByte: Byte = 0x11,
+    ): ByteArray {
+        val bytes = ByteArray(8192)
+        bytes[0] = 0x7F
+        bytes[1] = 'E'.code.toByte()
+        bytes[2] = 'L'.code.toByte()
+        bytes[3] = 'F'.code.toByte()
+        bytes[4] = if (eMachine == 183 || eMachine == 62) 2 else 1
+        bytes[5] = 1
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        buf.putShort(16, 3) // ET_DYN
+        buf.putShort(18, eMachine.toShort())
+        var cursor = 256
+        if (includeOnLoad) {
+            val m = "JNI_OnLoad\u0000".toByteArray(Charsets.US_ASCII)
+            System.arraycopy(m, 0, bytes, cursor, m.size)
+            cursor += m.size + 16
+        }
+        if (includeMarker) {
+            val m = "${NativePackRepository.NATIVE_ENGINE_MARKER}\u0000".toByteArray(Charsets.US_ASCII)
+            System.arraycopy(m, 0, bytes, cursor, m.size)
+            cursor += m.size + 16
+        }
+        bytes[cursor] = seedByte
+        return bytes
+    }
+
+    @Test
+    fun `native pack repository validates elf imports zip packs rejects zip slip and verifies sha256`() {
+        val tempDir = Files.createTempDirectory("dspro_native_repo_test").toFile()
+        try {
+            val packDir = File(tempDir, "installed_pack")
+            val soArm64 = buildSyntheticNativeSo(183, seedByte = 0x21)
+            val soArm32 = buildSyntheticNativeSo(40, seedByte = 0x32)
+            val sha64 = MessageDigest.getInstance("SHA-256").digest(soArm64).joinToString("") { "%02x".format(it) }
+            val sha32 = MessageDigest.getInstance("SHA-256").digest(soArm32).joinToString("") { "%02x".format(it) }
+
+            val manifestJson = """
+                {
+                  "abis": {
+                    "arm64-v8a": { "sha256": "$sha64", "size": ${soArm64.size} },
+                    "armeabi-v7a": { "sha256": "$sha32", "size": ${soArm32.size} }
+                  }
+                }
+            """.trimIndent()
+
+            val packZip = File(tempDir, "dspro-native-pack.zip")
+            ZipOutputStream(FileOutputStream(packZip)).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write(manifestJson.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdspro_native.so"))
+                zip.write(soArm64)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/armeabi-v7a/libdspro_native.so"))
+                zip.write(soArm32)
+                zip.closeEntry()
+            }
+            val zipSha = MessageDigest.getInstance("SHA-256").digest(packZip.readBytes()).joinToString("") { "%02x".format(it) }
+
+            val status = NativePackRepository.installFromFile(
+                packDir = packDir,
+                sourceFile = packZip,
+                sourceLabel = "dspro-native-pack.zip",
+                expectedSha256 = zipSha,
+                downloadUrl = "https://example.com/dspro-native-pack.zip",
+            )
+            assertTrue(status.isInstalled)
+            assertEquals(listOf("arm64-v8a", "armeabi-v7a"), status.abis)
+            assertEquals((soArm64.size + soArm32.size).toLong(), status.totalBytes)
+
+            val loaded = NativePackRepository.loadPackBinaries(packDir)
+            assertArrayEquals(soArm64, loaded["arm64-v8a"])
+            assertArrayEquals(soArm32, loaded["armeabi-v7a"])
+
+            // Single .so import merges new ABI alongside existing ABIs
+            val soX64File = File(tempDir, "libdspro_native_x64.so").apply {
+                writeBytes(buildSyntheticNativeSo(62, seedByte = 0x43))
+            }
+            val merged = NativePackRepository.installFromFile(
+                packDir = packDir,
+                sourceFile = soX64File,
+                sourceLabel = "libdspro_native_x64.so",
+            )
+            assertEquals(listOf("arm64-v8a", "armeabi-v7a", "x86_64"), merged.abis)
+
+            // Reject invalid SHA-256
+            assertTrue(
+                runCatching {
+                    NativePackRepository.installFromFile(
+                        packDir = File(tempDir, "bad_sha_pack"),
+                        sourceFile = packZip,
+                        sourceLabel = "bad_sha",
+                        expectedSha256 = "0".repeat(64),
+                    )
+                }.isFailure,
+            )
+
+            // Reject missing JNI_OnLoad or missing marker
+            assertTrue(
+                runCatching {
+                    NativePackRepository.validateNativeElf(buildSyntheticNativeSo(183, includeOnLoad = false))
+                }.isFailure,
+            )
+            assertTrue(
+                runCatching {
+                    NativePackRepository.validateNativeElf(buildSyntheticNativeSo(183, includeMarker = false))
+                }.isFailure,
+            )
+
+            // Reject Zip-Slip path traversal
+            val slipZip = File(tempDir, "slip.zip")
+            ZipOutputStream(FileOutputStream(slipZip)).use { zip ->
+                zip.putNextEntry(ZipEntry("../../lib/arm64-v8a/libdspro_native.so"))
+                zip.write(soArm64)
+                zip.closeEntry()
+            }
+            assertTrue(
+                runCatching {
+                    NativePackRepository.installFromFile(File(tempDir, "slip_pack"), slipZip, "slip.zip")
+                }.isFailure,
+            )
+
+            NativePackRepository.clearPackDirectory(packDir)
+            assertFalse(NativePackRepository.readPackStatus(packDir).isInstalled)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `native derive mix matches deterministic vector and alters aes key`() {
+        val chal = ByteArray(32) { i -> (i * 11 + 3).toByte() }
+        val mix = ByteArray(32) { i -> (i * 17 + 9).toByte() }
+
+        val k1 = ApkProtectionProcessor.nativeDeriveMix(chal, mix, 0xA1)
+        val k2 = ApkProtectionProcessor.nativeDeriveMix(chal, mix, 0xA1)
+        val kDiffDomain = ApkProtectionProcessor.nativeDeriveMix(chal, mix, 0xA2)
+
+        assertEquals(32, k1.size)
+        assertArrayEquals(k1, k2)
+        assertFalse(k1.contentEquals(chal))
+        assertFalse(k1.contentEquals(kDiffDomain))
+    }
+
+    @Test
+    fun `native protection injects 16kb aligned so seals core N1 and guard NATIVE digests`() {
+        val tempDir = Files.createTempDirectory("dspro_native_apk_test").toFile()
+        try {
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.native.app", debuggable = true, allowBackup = true)
+            val appDex = buildSyntheticDexWithStrings(secretLiteral = "https://native.secret.test/api")
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
+
+            val soArm64 = buildSyntheticNativeSo(183, seedByte = 0x55)
+            val soArm32 = buildSyntheticNativeSo(40, seedByte = 0x66)
+            val sha64 = MessageDigest.getInstance("SHA-256").digest(soArm64).joinToString("") { "%02x".format(it) }
+            val sha32 = MessageDigest.getInstance("SHA-256").digest(soArm32).joinToString("") { "%02x".format(it) }
+
+            // 1. Pure Java/Kotlin APK receives all ABIs 16KB-aligned
+            val pureApk = File(tempDir, "pure.apk")
+            ZipOutputStream(FileOutputStream(pureApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+            }
+
+            val pureOut = File(tempDir, "pure_protected.apk")
+            val stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = pureApk,
+                outputFile = pureOut,
+                analysis = sampleApk(pureApk.absolutePath).copy(packageName = "com.native.app"),
+                config = ProtectionConfig(
+                    dsProDexEncryption = true,
+                    antiDump = true,
+                    antiTampering = true,
+                    nativeProtection = true,
+                ),
+                guardDexBytes = guardDex,
+                coreDexBytes = coreDex,
+                nativeBinaries = mapOf("arm64-v8a" to soArm64, "armeabi-v7a" to soArm32),
+            )
+            assertEquals(listOf("arm64-v8a", "armeabi-v7a"), stats.injectedNativeAbis)
+            assertTrue(stats.guardProviderInjected)
+            assertTrue(stats.coreProtectionInjected)
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(pureOut).first)
+
+            // Verify exact 16KB data offset alignment inside ZIP for .so entries
+            val rawOutBytes = pureOut.readBytes()
+            val outBuf = ByteBuffer.wrap(rawOutBytes).order(ByteOrder.LITTLE_ENDIAN)
+            var scan = 0
+            var checkedSoOffsets = 0
+            while (scan + 30 <= rawOutBytes.size) {
+                if (outBuf.getInt(scan) == 0x04034B50) {
+                    val compMethod = outBuf.getShort(scan + 8).toInt() and 0xFFFF
+                    val nameLen = outBuf.getShort(scan + 26).toInt() and 0xFFFF
+                    val extraLen = outBuf.getShort(scan + 28).toInt() and 0xFFFF
+                    val entryName = String(rawOutBytes, scan + 30, nameLen, Charsets.UTF_8)
+                    val dataOffset = scan + 30 + nameLen + extraLen
+                    if (entryName.endsWith(".so")) {
+                        assertEquals(ZipEntry.STORED, compMethod)
+                        assertEquals("Expected 16KB alignment for $entryName", 0, dataOffset % 16384)
+                        checkedSoOffsets++
+                    }
+                    val compSize = outBuf.getInt(scan + 18)
+                    if (compSize >= 0) {
+                        scan = dataOffset + compSize
+                        continue
+                    }
+                }
+                scan++
+            }
+            assertEquals(2, checkedSoOffsets)
+
+            ZipFile(pureOut).use { outZip ->
+                val (metaLines, decrypted) = decryptCorePayloads(outZip, "com.native.app")
+                assertEquals(1, decrypted.size)
+                assertTrue(metaLines.size >= 13)
+                assertEquals("N1", metaLines[11].trim())
+                assertTrue(metaLines[12].contains("arm64-v8a=$sha64"))
+                assertTrue(metaLines[12].contains("armeabi-v7a=$sha32"))
+
+                val guardLines = decryptGuardPolicy(outZip, "com.native.app")
+                val guardFlags = guardLines[0].trim().toInt()
+                assertTrue((guardFlags and (1 shl 11)) != 0)
+                val nativeLine = guardLines.firstOrNull { it.startsWith("NATIVE:") }
+                assertNotNull(nativeLine)
+                assertTrue(nativeLine!!.contains("arm64-v8a=$sha64"))
+            }
+
+            // 2. Existing arm64-only APK only injects arm64-v8a (does not add empty armeabi-v7a dir)
+            val arm64Apk = File(tempDir, "arm64_only.apk")
+            ZipOutputStream(FileOutputStream(arm64Apk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libexisting.so"))
+                zip.write(ByteArray(256))
+                zip.closeEntry()
+            }
+            val arm64Out = File(tempDir, "arm64_only_out.apk")
+            val arm64Stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = arm64Apk,
+                outputFile = arm64Out,
+                analysis = sampleApk(arm64Apk.absolutePath).copy(packageName = "com.native.app"),
+                config = ProtectionConfig(nativeProtection = true),
+                guardDexBytes = guardDex,
+                nativeBinaries = mapOf("arm64-v8a" to soArm64, "armeabi-v7a" to soArm32),
+            )
+            assertEquals(listOf("arm64-v8a"), arm64Stats.injectedNativeAbis)
+            ZipFile(arm64Out).use { outZip ->
+                assertNotNull(outZip.getEntry("lib/arm64-v8a/libdspro_native.so"))
+                assertNull(outZip.getEntry("lib/armeabi-v7a/libdspro_native.so"))
+            }
+
+            // 3. Reject if target APK requires armeabi-v7a too, but pack only has arm64-v8a
+            val dualApk = File(tempDir, "dual_abi.apk")
+            ZipOutputStream(FileOutputStream(dualApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libexisting.so"))
+                zip.write(ByteArray(128))
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/armeabi-v7a/libexisting.so"))
+                zip.write(ByteArray(128))
+                zip.closeEntry()
+            }
+            assertTrue(
+                runCatching {
+                    ApkProtectionProcessor.transformApkArchive(
+                        inputFile = dualApk,
+                        outputFile = File(tempDir, "should_fail.apk"),
+                        analysis = sampleApk(dualApk.absolutePath).copy(packageName = "com.native.app"),
+                        config = ProtectionConfig(nativeProtection = true),
+                        guardDexBytes = guardDex,
+                        nativeBinaries = mapOf("arm64-v8a" to soArm64),
+                    )
+                }.isFailure,
+            )
         } finally {
             tempDir.deleteRecursively()
         }

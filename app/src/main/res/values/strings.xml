@@ -4,4 +4,8 @@
     <string name="select_apk">Select APK</string>
     <string name="start_protection">Start Encrypt</string>
     <string name="export_apk">Export APK</string>
+    <string name="native_engine_title">Native C++ Engine (.so)</string>
+    <string name="import_native_pack">Import .zip/.so</string>
+    <string name="download_native_pack">Online Download</string>
+    <string name="cd_clear_native_pack">Remove installed Native C++ Engine pack</string>
 </resources>
