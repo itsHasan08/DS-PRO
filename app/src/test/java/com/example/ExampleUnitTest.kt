@@ -951,7 +951,7 @@ class ExampleUnitTest {
                 val guardLines = decryptGuardPolicy(outZip, "com.demo.app")
                 // 1 + 16 + 32 + 64 + 256 + 512 + 1024 = 1905
                 assertEquals("1905", guardLines[0])
-                assertEquals("com.dspro.core.DsProCoreLoader", guardLines[1].trim())
+                assertEquals("com.dspro.core.DsProApplication", guardLines[1].trim())
                 assertEquals("7", guardLines[2])
                 val dexCountLine = guardLines[3 + 7]
                 assertEquals("2", dexCountLine)
@@ -1003,19 +1003,26 @@ class ExampleUnitTest {
         assertTrue(DexPatcher.containsAsciiMarker(guardBytes, "Lcom/dspro/guard/DsProGuardProvider;"))
         assertTrue(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProComponentFactory;"))
         assertTrue(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProApplication;"))
-        assertTrue(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProHostClassLoader;"))
-        assertTrue(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProHostClassLoader\$ResourceBridgeClassLoader;"))
+        // R8 full mode obfuscates & repackages internal Core/Guard helper classes into o.* / p.*
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProCoreLoader;"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProHostClassLoader;"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/dspro/core/DsProHostClassLoader\$ResourceBridgeClassLoader;"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "Lcom/stub/StubApp;"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "isEmulator"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "XposedBridge"))
-        // Verify compile-time xorshift XOR obfuscation hid sensitive runtime strings & domain separators from plaintext DEX inspection
+        // Verify compile-time xorshift XOR obfuscation hid ALL sensitive runtime strings & domain separators from plaintext DEX inspection
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "blackdex"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "/proc/self/maps"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "/proc/self/wchan"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "ptrace_stop"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "lspatch"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "memfd:lspatch"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "liblsplant"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "frida-gadget"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "sPackageManager"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "mInstrumentation"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "SHA-256"))
+        assertFalse(DexPatcher.containsAsciiMarker(coreBytes, "AES/GCM/NoPadding"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":V7M:"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":CM:"))
         assertFalse(DexPatcher.containsAsciiMarker(coreBytes, ":RM:"))
@@ -1025,8 +1032,12 @@ class ExampleUnitTest {
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "/proc/self/wchan"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "ptrace_stop"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "lspatch"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "memfd:lspatch"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "liblsplant"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "frida-gadget"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "sPackageManager"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "SHA-256"))
+        assertFalse(DexPatcher.containsAsciiMarker(guardBytes, "AES/GCM/NoPadding"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":GM:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":RM:"))
         assertFalse(DexPatcher.containsAsciiMarker(guardBytes, ":DSPRO_GCFG_V7:"))
@@ -2904,6 +2915,234 @@ class ExampleUnitTest {
             ZipFile(manifestOnlyOut).use { zip ->
                 assertNotNull(zip.getEntry("assets/dexopt/baseline.prof"))
                 assertNotNull(zip.getEntry("assets/dexopt/baseline.profm"))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `control flow obfuscation inverts conditional branch polarity and flips trampoline when safe`() {
+        val totalSize = 512
+        val bytes = ByteArray(totalSize)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+
+        System.arraycopy("dex\n035\u0000".toByteArray(Charsets.US_ASCII), 0, bytes, 0, 8)
+        buf.putInt(32, totalSize)
+        buf.putInt(36, 112)
+        buf.putInt(40, 0x12345678)
+
+        val classDefsOff = 112
+        buf.putInt(96, 1)
+        buf.putInt(100, classDefsOff)
+        buf.putInt(classDefsOff + 16, -1)
+        val classDataOff = 144
+        buf.putInt(classDefsOff + 24, classDataOff)
+
+        val codeOff = 160
+        bytes[144] = 0
+        bytes[145] = 0
+        bytes[146] = 1
+        bytes[147] = 0
+        bytes[148] = 1
+        bytes[149] = 1
+        bytes[150] = (0x80 or (codeOff and 0x7F)).toByte()
+        bytes[151] = (codeOff shr 7).toByte()
+
+        // Method layout:
+        // pc=0..1: if-eqz v0, +3 (jumps to pc=3 when v0==0; falls to pc=2)
+        // pc=2:    goto +2        (jumps to pc=4 when v0!=0; safe to flip because pc=2 is NOT a branch target)
+        // pc=3:    return-void    (target when v0==0)
+        // pc=4:    goto +2        (jumps to pc=6 -> return-void)
+        // pc=5:    if-eqz v1, +3  (jumps to pc=8 when v1==0)
+        // pc=6:    return-void
+        // pc=7:    goto +2        (pc=7 is right after return-void, wait: pc=8 is target; let's add a second protected trampoline!)
+        // Actually keep a clean second branch where pc=7 is ALSO a jump target so Pass 3B must leave it alone:
+        // pc=0..1: if-eqz v0, +3 -> pc=3
+        // pc=2:    goto +2        -> pc=4
+        // pc=3:    return-void
+        // pc=4:    goto +3        -> pc=7 (targets the goto below!)
+        // pc=5..6: if-eqz v0, +3 -> pc=8
+        // pc=7:    goto -4        -> pc=3 (UNSAFE to invert pc=5..6 because pc=7 is targeted by pc=4!)
+        // pc=8:    return-void
+        val insns = shortArrayOf(
+            0x0038.toShort(), // 0: if-eqz v0
+            0x0003.toShort(), // 1: +3 -> pc=3
+            0x0228.toShort(), // 2: goto +2 -> pc=4
+            0x000e.toShort(), // 3: return-void
+            0x0328.toShort(), // 4: goto +3 -> pc=7
+            0x0038.toShort(), // 5: if-eqz v0
+            0x0003.toShort(), // 6: +3 -> pc=8
+            0xFC28.toShort(), // 7: goto -4 -> pc=3 (protected because pc=4 jumps to pc=7)
+            0x000e.toShort(), // 8: return-void
+        )
+        buf.putInt(codeOff + 12, insns.size)
+        for (i in insns.indices) {
+            buf.putShort(codeOff + 16 + i * 2, insns[i])
+        }
+        DexPatcher.recomputeDexChecksums(bytes)
+
+        val (cfoDex, stats) = DexPatcher.obfuscateControlFlow(bytes)
+        assertTrue(DexPatcher.isValidDex(cfoDex))
+        assertTrue(stats.transformedUnits >= 2)
+
+        val outBuf = ByteBuffer.wrap(cfoDex).order(ByteOrder.LITTLE_ENDIAN)
+        val insnsOff = codeOff + 16
+        // pc=0..1 flipped to if-nez (0x0039) jumping directly to pc=4 (and Pass 3C threads pc=4 -> pc=7 -> pc=3!)
+        val op0 = outBuf.getShort(insnsOff + 0 * 2).toInt() and 0xFF
+        val rel0 = outBuf.getShort(insnsOff + 1 * 2).toInt()
+        val trampolineAt2 = outBuf.getShort(insnsOff + 2 * 2).toInt() and 0xFFFF
+        assertEquals(0x39, op0)
+        // False path from pc=0 went to pc=2 -> pc=4 -> pc=7 -> pc=3 (rel = +3 or threaded rel = +3 depending on Pass 3C):
+        assertTrue("Inverted branch must target false path (+4 or threaded +3/+7), got $rel0", rel0 == 4 || rel0 == 7 || rel0 == 3)
+        // Trampoline at pc=2 flipped to goto +1 (0x0128) falling into pc=3
+        assertEquals(0x0128, trampolineAt2)
+
+        // pc=5..6 MUST remain un-inverted (still if-eqz = 0x38) because pc=7 was an explicit jump target from pc=4
+        val op5 = outBuf.getShort(insnsOff + 5 * 2).toInt() and 0xFF
+        val trampolineAt7 = outBuf.getShort(insnsOff + 7 * 2).toInt() and 0xFFFF
+        assertEquals(0x38, op5)
+        assertEquals(0xFC28, trampolineAt7)
+    }
+
+    @Test
+    fun `guard-only protection binds _b hook across multiple entry classes in multi-class apk`() {
+        val tempDir = Files.createTempDirectory("dspro_multi_entry_guard_test").toFile()
+        try {
+            // Copy real app-debug.apk (which already has real multiple activities/application in manifest + real multi-class DEX)
+            val candidateApks = listOf(
+                File("build/outputs/apk/debug/app-debug.apk"),
+                File("app/build/outputs/apk/debug/app-debug.apk"),
+            )
+            val realApk = candidateApks.firstOrNull { it.exists() } ?: return
+            val realGuardDex = resolveRealTemplateDex("ds_pro_guard.dex") ?: return
+
+            val outApk = File(tempDir, "multi_entry_guard.apk")
+            val stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = realApk,
+                outputFile = outApk,
+                analysis = sampleApk(realApk.absolutePath).copy(packageName = "com.dspro.protection"),
+                config = ProtectionConfig(
+                    detectRoot = true,
+                    antiTampering = true,
+                    disableDebuggable = true,
+                ),
+                guardDexBytes = realGuardDex,
+            )
+            assertTrue(stats.guardProviderInjected)
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(outApk).first)
+
+            // Also verify direct DexPatcher.bindEntryToGuard binds ALL candidate classes present in a DEX
+            ZipFile(realApk).use { inZip ->
+                val rawManifest = inZip.getInputStream(inZip.getEntry("AndroidManifest.xml")).readBytes()
+                val candidates = AxmlManifestPatcher.extractEntryClassCandidates(rawManifest)
+                assertTrue(candidates.size >= 2)
+                val appDexBytes = inZip.entries().asSequence()
+                    .filter { it.name.matches(Regex("""classes\d*\.dex""")) }
+                    .map { inZip.getInputStream(it).use { s -> s.readBytes() } }
+                    .first { dex -> candidates.count { cand -> DexPatcher.containsAsciiMarker(dex, cand) } >= 2 }
+
+                val guardDesc = "L${AxmlManifestPatcher.GUARD_PROVIDER_CLASS.replace('.', '/')};"
+                val (boundAllDex, ok) = DexPatcher.bindEntryToGuard(
+                    dexBytes = appDexBytes,
+                    targetClassDescriptors = candidates.distinct(),
+                    guardClassDescriptor = guardDesc,
+                    bootMethodName = "_b",
+                )
+                assertTrue(ok)
+                assertTrue(DexPatcher.isValidDex(boundAllDex))
+                assertTrue(DexPatcher.isStringAndTypeOrderValid(boundAllDex))
+                // Re-running on boundAllDex must be a complete no-op because EVERY matching candidate in that DEX already got bound
+                val (idempotentDex, ok2) = DexPatcher.bindEntryToGuard(
+                    dexBytes = boundAllDex,
+                    targetClassDescriptors = candidates.distinct(),
+                    guardClassDescriptor = guardDesc,
+                    bootMethodName = "_b",
+                )
+                assertTrue(ok2)
+                assertArrayEquals(boundAllDex, idempotentDex)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `assist encrypt seals config and db assets while leaving images to resource encryption`() {
+        val tempDir = Files.createTempDirectory("dspro_assist_vs_resource_test").toFile()
+        try {
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.scope.split", debuggable = true, allowBackup = true)
+            val appDex = buildSyntheticDex(withDebugInfo = false)
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
+
+            val bannerPng = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
+            val secretJson = """{"api":"https://split.scope/v1"}""".toByteArray(Charsets.UTF_8)
+            val extensionlessDat = byteArrayOf(0x41, 0x42, 0x43, 0x44)
+
+            val inputApk = File(tempDir, "split_target.apk")
+            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/banner.png"))
+                zip.write(bannerPng)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/config.json"))
+                zip.write(secretJson)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/raw_blob"))
+                zip.write(extensionlessDat)
+                zip.closeEntry()
+            }
+
+            // 1. Assist Encrypt ONLY -> encrypts config.json & extensionless raw_blob, keeps banner.png in plain assets/
+            val assistOnlyOut = File(tempDir, "assist_only.apk")
+            val assistStats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = assistOnlyOut,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.scope.split"),
+                config = ProtectionConfig(assistEncrypt = true, resourceEncryption = false),
+                guardDexBytes = guardDex,
+            )
+            assertEquals(2, assistStats.encryptedAssistCount)
+            assertEquals(0, assistStats.encryptedResourceCount)
+            ZipFile(assistOnlyOut).use { zip ->
+                assertNotNull("Assist Encrypt should NOT strip UI image assets", zip.getEntry("assets/banner.png"))
+                assertNull(zip.getEntry("assets/config.json"))
+                assertNull(zip.getEntry("assets/raw_blob"))
+                val vault = decryptResourceVaultBytes(zip, "com.scope.split")
+                val vaultFile = File(tempDir, "assist_vault.apk").apply { writeBytes(vault) }
+                ZipFile(vaultFile).use { vz ->
+                    assertNotNull(vz.getEntry("assets/config.json"))
+                    assertNotNull(vz.getEntry("assets/raw_blob"))
+                    assertNull(vz.getEntry("assets/banner.png"))
+                }
+            }
+
+            // 2. Resource Encryption enabled -> seals banner.png as well alongside config.json and raw_blob
+            val fullResOut = File(tempDir, "resource_full.apk")
+            val resStats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = fullResOut,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.scope.split"),
+                config = ProtectionConfig(assistEncrypt = false, resourceEncryption = true),
+                guardDexBytes = guardDex,
+                coreDexBytes = coreDex,
+            )
+            assertEquals(3, resStats.encryptedResourceCount)
+            assertEquals(0, resStats.encryptedAssistCount)
+            ZipFile(fullResOut).use { zip ->
+                assertNull(zip.getEntry("assets/banner.png"))
+                assertNull(zip.getEntry("assets/config.json"))
+                assertNull(zip.getEntry("assets/raw_blob"))
+                val vault = decryptResourceVault(zip, "com.scope.split")
+                assertArrayEquals(bannerPng, vault["assets/banner.png"])
+                assertArrayEquals(secretJson, vault["assets/config.json"])
+                assertArrayEquals(extensionlessDat, vault["assets/raw_blob"])
             }
         } finally {
             tempDir.deleteRecursively()

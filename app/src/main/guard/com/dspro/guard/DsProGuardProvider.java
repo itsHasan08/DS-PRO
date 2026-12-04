@@ -144,6 +144,10 @@ public final class DsProGuardProvider extends ContentProvider {
         return watchdogStarted;
     }
 
+    public static boolean _w() {
+        return watchdogStarted;
+    }
+
     private static volatile boolean resourcesMounted = false;
     private static volatile Object cachedResourcesLoader = null;
     private static volatile String cachedLegacyAssetPath = null;
@@ -504,9 +508,9 @@ public final class DsProGuardProvider extends ContentProvider {
         if (coreClsName != null && !coreClsName.isEmpty()) {
             try {
                 Class<?> coreCls = Class.forName(coreClsName, false, context.getClassLoader());
-                Method mountMethod = coreCls.getDeclaredMethod("mountEncryptedResources", Context.class);
-                mountMethod.setAccessible(true);
-                mountMethod.invoke(null, context);
+                Method bridgeMethod = coreCls.getDeclaredMethod(/*O*/"_x"/*O*/, int.class, Object.class);
+                bridgeMethod.setAccessible(true);
+                bridgeMethod.invoke(null, Integer.valueOf(1), context);
                 return;
             } catch (ClassNotFoundException ignored) {
             } catch (Throwable t) {
@@ -625,6 +629,7 @@ public final class DsProGuardProvider extends ContentProvider {
                             fos.flush();
                         }
                         pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
+                        tmp.delete();
                         Object loader = Api30.loadFromApkFd(pfd);
                         if (loader != null) {
                             cachedResourcesLoader = loader;
@@ -683,9 +688,9 @@ public final class DsProGuardProvider extends ContentProvider {
         if (coreClsName != null && !coreClsName.isEmpty()) {
             try {
                 Class<?> coreCls = Class.forName(coreClsName, false, context.getClassLoader());
-                Method attachMethod = coreCls.getDeclaredMethod("attachResourcesIfMounted", Context.class);
-                attachMethod.setAccessible(true);
-                attachMethod.invoke(null, context);
+                Method bridgeMethod = coreCls.getDeclaredMethod(/*O*/"_x"/*O*/, int.class, Object.class);
+                bridgeMethod.setAccessible(true);
+                bridgeMethod.invoke(null, Integer.valueOf(2), context);
                 return;
             } catch (ClassNotFoundException ignored) {
             } catch (Throwable ignored) {
@@ -898,9 +903,9 @@ public final class DsProGuardProvider extends ContentProvider {
         }
         try {
             Class<?> coreCls = Class.forName(coreClsName, false, context.getClassLoader());
-            Method m = coreCls.getDeclaredMethod("isInitialized");
+            Method m = coreCls.getDeclaredMethod(/*O*/"_x"/*O*/, int.class, Object.class);
             m.setAccessible(true);
-            return Boolean.TRUE.equals(m.invoke(null));
+            return Boolean.TRUE.equals(m.invoke(null, Integer.valueOf(3), null));
         } catch (Throwable ignored) {
             return false;
         }
@@ -913,9 +918,9 @@ public final class DsProGuardProvider extends ContentProvider {
         }
         try {
             Class<?> coreCls = Class.forName(coreClsName, false, context.getClassLoader());
-            Method m = coreCls.getDeclaredMethod("isCoreWatchdogStarted");
+            Method m = coreCls.getDeclaredMethod(/*O*/"_x"/*O*/, int.class, Object.class);
             m.setAccessible(true);
-            return Boolean.TRUE.equals(m.invoke(null));
+            return Boolean.TRUE.equals(m.invoke(null, Integer.valueOf(4), null));
         } catch (Throwable ignored) {
             return false;
         }
@@ -1574,6 +1579,7 @@ public final class DsProGuardProvider extends ContentProvider {
                     || containsIgnoreCase(line, /*O*/"linjector"/*O*/)
                     || containsIgnoreCase(line, /*O*/"lspatch"/*O*/)
                     || containsIgnoreCase(line, /*O*/"liblspatch"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:lspatch"/*O*/)
                     || containsIgnoreCase(line, /*O*/"sigbypass"/*O*/)
                     || containsIgnoreCase(line, /*O*/"bin.mt.plus"/*O*/)
                     || containsIgnoreCase(line, /*O*/"cc.binmt"/*O*/)
@@ -1587,12 +1593,23 @@ public final class DsProGuardProvider extends ContentProvider {
                     || containsIgnoreCase(line, /*O*/"libdobby"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libsubstrate"/*O*/)
                     || containsIgnoreCase(line, /*O*/"zygisk"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:zygisk"/*O*/)
                     || containsIgnoreCase(line, /*O*/"shamiko"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:shamiko"/*O*/)
                     || containsIgnoreCase(line, /*O*/"lspd"/*O*/)
                     || containsIgnoreCase(line, /*O*/"lsposed"/*O*/)
                     || containsIgnoreCase(line, /*O*/"edxposed"/*O*/)
                     || containsIgnoreCase(line, /*O*/"xposedbridge"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libxposed"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"liblsplant"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"lsplant"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libshadowhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"shadowhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libbytehook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"bytehook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libxhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libandfix"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libartfix"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libriru"/*O*/)
                     || (containsIgnoreCase(line, /*O*/"/data/local/tmp/"/*O*/)
                         && (containsIgnoreCase(line, ".so") || containsIgnoreCase(line, ".dex")))) {
@@ -1667,7 +1684,67 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
             } catch (Throwable ignored) {
             }
+            if (hasNativeHookedNamedMethod(System.class, /*O*/"loadLibrary"/*O*/)
+                || hasNativeHookedNamedMethod(Runtime.class, /*O*/"loadLibrary0"/*O*/)) {
+                return true;
+            }
+            try {
+                Class<?> dplCls = Class.forName(/*O*/"dalvik.system.DexPathList"/*O*/);
+                if (hasNativeHookedNamedMethod(dplCls, /*O*/"makeInMemoryDexElements"/*O*/)
+                    || hasNativeHookedNamedMethod(dplCls, /*O*/"makeDexElements"/*O*/)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (hasSuspiciousPreloadEnv() || hasSuspiciousClassLoaderChain()) {
+                return true;
+            }
         } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean hasNativeHookedNamedMethod(Class<?> cls, String name) {
+        try {
+            for (Method m : cls.getDeclaredMethods()) {
+                if (name.equals(m.getName()) && Modifier.isNative(m.getModifiers())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean hasSuspiciousPreloadEnv() {
+        String ldPreload = safeLower(System.getenv(/*O*/"LD_PRELOAD"/*O*/));
+        String clsPath = safeLower(System.getenv(/*O*/"CLASSPATH"/*O*/));
+        String combined = ldPreload + " " + clsPath;
+        return combined.contains(/*O*/"frida"/*O*/)
+            || combined.contains(/*O*/"gadget"/*O*/)
+            || combined.contains(/*O*/"xposed"/*O*/)
+            || combined.contains(/*O*/"lsposed"/*O*/)
+            || combined.contains(/*O*/"lspatch"/*O*/)
+            || combined.contains(/*O*/"edhooker"/*O*/)
+            || combined.contains(/*O*/"substrate"/*O*/);
+    }
+
+    private static boolean hasSuspiciousClassLoaderChain() {
+        ClassLoader cl = DsProGuardProvider.class.getClassLoader();
+        int depth = 0;
+        while (cl != null && depth < 12) {
+            String name = safeLower(cl.getClass().getName());
+            if (name.contains(/*O*/"xposed"/*O*/)
+                || name.contains(/*O*/"lsposed"/*O*/)
+                || name.contains(/*O*/"lspatch"/*O*/)
+                || name.contains(/*O*/"blackbox"/*O*/)
+                || name.contains(/*O*/"blackdex"/*O*/)
+                || name.contains(/*O*/"sandhook"/*O*/)
+                || name.contains(/*O*/"frida"/*O*/)) {
+                return true;
+            }
+            cl = cl.getParent();
+            depth++;
         }
         return false;
     }
@@ -1810,27 +1887,45 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
             }
         }
-        return containsInFile(/*O*/"/proc/mounts"/*O*/, /*O*/"magisk"/*O*/, /*O*/"kernelsu"/*O*/, /*O*/"apatch"/*O*/);
+        return containsInFile(/*O*/"/proc/mounts"/*O*/, /*O*/"magisk"/*O*/, /*O*/"kernelsu"/*O*/, /*O*/"apatch"/*O*/, /*O*/"zygisk"/*O*/)
+            || containsInFile(/*O*/"/proc/self/mountinfo"/*O*/, /*O*/"magisk"/*O*/, /*O*/"kernelsu"/*O*/, /*O*/"apatch"/*O*/, /*O*/"zygisk"/*O*/);
     }
 
     private static boolean isDebuggerAttachedFast() {
         return Debug.isDebuggerConnected() || Debug.waitingForDebugger();
     }
 
-    private static boolean isDebuggerAttached() {
-        if (isDebuggerAttachedFast()) {
-            return true;
-        }
-        try (BufferedReader reader = new BufferedReader(new FileReader(/*O*/"/proc/self/status"/*O*/))) {
+    private static boolean readStatusTracerNonZero(File statusFile) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(statusFile))) {
             String line;
             String prefix = /*O*/"TracerPid:"/*O*/;
             while ((line = reader.readLine()) != null) {
                 if (line.startsWith(prefix)) {
                     String val = line.substring(prefix.length()).trim();
-                    if (!"0".equals(val) && !val.isEmpty()) {
+                    return !"0".equals(val) && !val.isEmpty();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean isDebuggerAttached() {
+        if (isDebuggerAttachedFast()) {
+            return true;
+        }
+        if (readStatusTracerNonZero(new File(/*O*/"/proc/self/status"/*O*/))) {
+            return true;
+        }
+        try {
+            File taskDir = new File(/*O*/"/proc/self/task"/*O*/);
+            File[] tasks = taskDir.listFiles();
+            if (tasks != null) {
+                for (File t : tasks) {
+                    File st = new File(t, /*O*/"status"/*O*/);
+                    if (st.isFile() && readStatusTracerNonZero(st)) {
                         return true;
                     }
-                    break;
                 }
             }
         } catch (Throwable ignored) {
@@ -3183,7 +3278,7 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 byte[] challenge = /*O*/"device-cert"/*O*/.getBytes(StandardCharsets.UTF_8);
                 KeyPairGenerator kpg = KeyPairGenerator.getInstance(
-                    android.security.keystore.KeyProperties.KEY_ALGORITHM_EC,
+                    "EC",
                     "AndroidKeyStore"
                 );
                 android.security.keystore.KeyGenParameterSpec.Builder builder =
@@ -3192,7 +3287,7 @@ public final class DsProGuardProvider extends ContentProvider {
                         android.security.keystore.KeyProperties.PURPOSE_SIGN
                     )
                         .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
-                        .setDigests(android.security.keystore.KeyProperties.DIGEST_SHA256)
+                        .setDigests("SHA-256")
                         .setAttestationChallenge(challenge);
                 kpg.initialize(builder.build());
                 kpg.generateKeyPair();

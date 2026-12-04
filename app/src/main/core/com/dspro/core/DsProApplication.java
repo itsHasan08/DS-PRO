@@ -150,6 +150,27 @@ public class DsProApplication extends Application {
         }
     }
 
+    public static Object _x(int op, Object arg) {
+        switch (op) {
+            case 1:
+                if (arg instanceof Context) {
+                    DsProCoreLoader.mountEncryptedResources((Context) arg);
+                }
+                return null;
+            case 2:
+                if (arg instanceof Context) {
+                    DsProCoreLoader.attachResourcesIfMounted((Context) arg);
+                }
+                return null;
+            case 3:
+                return Boolean.valueOf(DsProCoreLoader.isInitialized());
+            case 4:
+                return Boolean.valueOf(DsProCoreLoader.isCoreWatchdogStarted());
+            default:
+                return null;
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private void bindRealApplicationToSystem(Application targetApp) {
         try {

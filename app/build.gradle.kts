@@ -159,7 +159,7 @@ abstract class BuildGuardDexTask : DefaultTask() {
       val srcFile = File(rawPath)
       val rawText = srcFile.readText(Charsets.UTF_8)
       val helperTarget = if (name == "guard") "_xs" else "DsProCoreLoader._xs"
-      val transformed = obfuscateMarkedLiterals(rawText, helperTarget, seedBase = (name.hashCode() xor (idx * 997)))
+      val transformed = obfuscateAllStringLiterals(rawText, helperTarget, seedBase = (name.hashCode() xor (idx * 997)))
       val destFile = stagedSrcDir.resolve("$idx/${srcFile.name}").apply {
         parentFile?.mkdirs()
       }
@@ -183,46 +183,318 @@ abstract class BuildGuardDexTask : DefaultTask() {
     val classFiles = classesDir.walkTopDown()
       .filter { it.isFile && it.extension == "class" }
       .map { it.absolutePath }
+      .sorted()
       .toList()
     val dexTempDir = temporaryDir.resolve("${name}_dex").apply {
       deleteRecursively()
       mkdirs()
     }
-    execOperations.exec {
-      commandLine(
-        listOf(
-          d8Bin.absolutePath,
-          "--release",
-          "--min-api", "21",
-          "--lib", platformJar.absolutePath,
-          "--output", dexTempDir.absolutePath,
-        ) + classFiles,
-      )
+    val r8Jar = d8Bin.parentFile?.resolve("lib/d8.jar")?.takeIf { it.exists() }
+    if (r8Jar != null) {
+      val rulesFile = temporaryDir.resolve("${name}_rules.pro")
+      rulesFile.writeText(buildR8Rules(name), Charsets.UTF_8)
+      val javaBin = File(System.getProperty("java.home"), "bin/java").absolutePath
+      execOperations.exec {
+        commandLine(
+          listOf(
+            javaBin,
+            "-cp", r8Jar.absolutePath,
+            "com.android.tools.r8.R8",
+            "--release",
+            "--dex",
+            "--min-api", "21",
+            "--lib", platformJar.absolutePath,
+            "--pg-conf", rulesFile.absolutePath,
+            "--output", dexTempDir.absolutePath,
+          ) + classFiles,
+        )
+      }
+    } else {
+      execOperations.exec {
+        commandLine(
+          listOf(
+            d8Bin.absolutePath,
+            "--release",
+            "--min-api", "21",
+            "--lib", platformJar.absolutePath,
+            "--output", dexTempDir.absolutePath,
+          ) + classFiles,
+        )
+      }
     }
     val builtDex = dexTempDir.resolve("classes.dex")
     require(builtDex.exists() && builtDex.length() > 64) { "Failed to generate ${outputDex.name}" }
     builtDex.copyTo(outputDex, overwrite = true)
   }
 
-  private fun obfuscateMarkedLiterals(source: String, helperCall: String, seedBase: Int): String {
-    val pattern = Regex("""/\*O\*/"([^"\\]*)"/\*O\*/""")
-    var counter = 1
-    return pattern.replace(source) { match ->
-      val literal = match.groupValues[1]
-      val rawBytes = literal.toByteArray(Charsets.UTF_8)
-      val seed = ((seedBase xor (counter * 0x45D9F3B)) or 1)
-      counter++
-      var s = seed xor 0x5A3C96E1
-      val encoded = rawBytes.mapIndexed { i, b ->
-        s = s xor (s shl 13)
-        s = s xor (s ushr 17)
-        s = s xor (s shl 5)
-        val rot = ((s ushr 16) + i * 19) and 0xFF
-        val enc = (b.toInt() and 0xFF) xor (s and 0xFF) xor rot
-        "(byte)0x%02X".format(enc)
-      }.joinToString(",")
-      "$helperCall($seed,new byte[]{$encoded})"
+  private fun buildR8Rules(name: String): String {
+    return if (name == "guard") {
+      """
+      -optimizationpasses 3
+      -allowaccessmodification
+      -repackageclasses 'p'
+      -dontnote
+      -dontwarn
+      -keep public class com.dspro.guard.DsProGuardProvider {
+        public <init>();
+        public boolean onCreate();
+        public static void _b();
+        public static boolean _w();
+        public android.database.Cursor query(android.net.Uri, java.lang.String[], java.lang.String, java.lang.String[], java.lang.String);
+        public java.lang.String getType(android.net.Uri);
+        public android.net.Uri insert(android.net.Uri, android.content.ContentValues);
+        public int delete(android.net.Uri, java.lang.String, java.lang.String[]);
+        public int update(android.net.Uri, android.content.ContentValues, java.lang.String, java.lang.String[]);
+      }
+      -keepclassmembers class * {
+        static byte[] _g*();
+        static byte[] _r*();
+        static byte[] _m*();
+      }
+      """.trimIndent()
+    } else {
+      """
+      -optimizationpasses 3
+      -allowaccessmodification
+      -repackageclasses 'o'
+      -dontnote
+      -dontwarn
+      -keep public class com.dspro.core.DsProApplication {
+        public <init>();
+        protected void attachBaseContext(android.content.Context);
+        public android.content.Context getApplicationContext();
+        public java.lang.ClassLoader getClassLoader();
+        public void onCreate();
+        public void onConfigurationChanged(android.content.res.Configuration);
+        public void onLowMemory();
+        public void onTrimMemory(int);
+        public void onTerminate();
+        public static java.lang.Object _x(int, java.lang.Object);
+      }
+      -keep public class com.dspro.core.DsProComponentFactory {
+        public <init>();
+        public java.lang.ClassLoader instantiateClassLoader(java.lang.ClassLoader, android.content.pm.ApplicationInfo);
+        public android.app.Application instantiateApplication(java.lang.ClassLoader, java.lang.String);
+        public android.app.Activity instantiateActivity(java.lang.ClassLoader, java.lang.String, android.content.Intent);
+        public android.content.BroadcastReceiver instantiateReceiver(java.lang.ClassLoader, java.lang.String, android.content.Intent);
+        public android.app.Service instantiateService(java.lang.ClassLoader, java.lang.String, android.content.Intent);
+        public android.content.ContentProvider instantiateProvider(java.lang.ClassLoader, java.lang.String);
+      }
+      -keepclassmembers class * {
+        static byte[] _k*();
+      }
+      """.trimIndent()
     }
+  }
+
+  private fun obfuscateAllStringLiterals(source: String, helperCall: String, seedBase: Int): String {
+    val sb = StringBuilder(source.length + 4096)
+    val n = source.length
+    var i = 0
+    var counter = 1
+    var annotationArgDepth = 0
+    var expectingAnnotationParens = false
+    var lastIdentifier = ""
+
+    while (i < n) {
+      val c = source[i]
+
+      // Line comment
+      if (c == '/' && i + 1 < n && source[i + 1] == '/') {
+        val end = source.indexOf('\n', i + 2).let { if (it < 0) n else it + 1 }
+        sb.append(source, i, end)
+        i = end
+        continue
+      }
+
+      // Block comment (strip legacy /*O*/ markers cleanly)
+      if (c == '/' && i + 1 < n && source[i + 1] == '*') {
+        val endIdx = source.indexOf("*/", i + 2)
+        val end = if (endIdx < 0) n else endIdx + 2
+        if (source.regionMatches(i, "/*O*/", 0, 5)) {
+          i = end
+        } else {
+          sb.append(source, i, end)
+          i = end
+        }
+        continue
+      }
+
+      // Char literal
+      if (c == '\'') {
+        val start = i
+        i++
+        while (i < n) {
+          val ch = source[i++]
+          if (ch == '\\' && i < n) {
+            i++
+          } else if (ch == '\'') {
+            break
+          }
+        }
+        sb.append(source, start, i)
+        expectingAnnotationParens = false
+        lastIdentifier = ""
+        continue
+      }
+
+      // Annotations (@Foo or @Foo(...))
+      if (c == '@') {
+        sb.append(c)
+        i++
+        while (i < n && (source[i].isJavaIdentifierPart() || source[i] == '.')) {
+          sb.append(source[i])
+          i++
+        }
+        expectingAnnotationParens = true
+        lastIdentifier = ""
+        continue
+      }
+
+      if (expectingAnnotationParens) {
+        if (c.isWhitespace()) {
+          sb.append(c)
+          i++
+          continue
+        } else if (c == '(') {
+          annotationArgDepth = 1
+          expectingAnnotationParens = false
+          sb.append(c)
+          i++
+          continue
+        } else {
+          expectingAnnotationParens = false
+        }
+      }
+
+      if (annotationArgDepth > 0) {
+        if (c == '"') {
+          val start = i
+          i++
+          while (i < n) {
+            val ch = source[i++]
+            if (ch == '\\' && i < n) {
+              i++
+            } else if (ch == '"') {
+              break
+            }
+          }
+          sb.append(source, start, i)
+          continue
+        }
+        if (c == '(') annotationArgDepth++
+        else if (c == ')') annotationArgDepth--
+        sb.append(c)
+        i++
+        continue
+      }
+
+      // String literal
+      if (c == '"') {
+        val start = i
+        i++
+        val decoded = StringBuilder()
+        var valid = true
+        while (i < n) {
+          val ch = source[i++]
+          if (ch == '"') {
+            break
+          }
+          if (ch == '\n' || ch == '\r') {
+            valid = false
+            break
+          }
+          if (ch == '\\') {
+            if (i >= n) {
+              valid = false
+              break
+            }
+            when (val esc = source[i++]) {
+              'n' -> decoded.append('\n')
+              'r' -> decoded.append('\r')
+              't' -> decoded.append('\t')
+              'b' -> decoded.append('\b')
+              'f' -> decoded.append('\u000C')
+              '"' -> decoded.append('"')
+              '\'' -> decoded.append('\'')
+              '\\' -> decoded.append('\\')
+              'u' -> {
+                while (i < n && source[i] == 'u') i++
+                if (i + 4 <= n) {
+                  val hex = source.substring(i, i + 4)
+                  val code = hex.toIntOrNull(16)
+                  if (code != null) {
+                    decoded.append(code.toChar())
+                    i += 4
+                  } else {
+                    valid = false
+                    break
+                  }
+                } else {
+                  valid = false
+                  break
+                }
+              }
+              in '0'..'7' -> {
+                var oct = esc - '0'
+                if (i < n && source[i] in '0'..'7') {
+                  oct = (oct shl 3) + (source[i++] - '0')
+                  if (esc <= '3' && i < n && source[i] in '0'..'7') {
+                    oct = (oct shl 3) + (source[i++] - '0')
+                  }
+                }
+                decoded.append(oct.toChar())
+              }
+              else -> {
+                valid = false
+                break
+              }
+            }
+          } else {
+            decoded.append(ch)
+          }
+        }
+        val rawLiteral = source.substring(start, i)
+        val decodedStr = decoded.toString()
+        val rawBytes = decodedStr.toByteArray(Charsets.UTF_8)
+        if (!valid || lastIdentifier == "case" || rawBytes.size < 2) {
+          sb.append(rawLiteral)
+        } else {
+          val seed = ((seedBase xor (counter * 0x45D9F3B)) or 1)
+          counter++
+          var s = seed xor 0x5A3C96E1
+          val encoded = rawBytes.mapIndexed { idx, b ->
+            s = s xor (s shl 13)
+            s = s xor (s ushr 17)
+            s = s xor (s shl 5)
+            val rot = ((s ushr 16) + idx * 19) and 0xFF
+            val enc = (b.toInt() and 0xFF) xor (s and 0xFF) xor rot
+            "(byte)0x%02X".format(enc)
+          }.joinToString(",")
+          sb.append("$helperCall($seed,new byte[]{$encoded})")
+        }
+        lastIdentifier = ""
+        continue
+      }
+
+      if (c.isJavaIdentifierStart()) {
+        val idStart = i
+        i++
+        while (i < n && source[i].isJavaIdentifierPart()) {
+          i++
+        }
+        lastIdentifier = source.substring(idStart, i)
+        sb.append(lastIdentifier)
+        continue
+      }
+
+      if (!c.isWhitespace()) {
+        lastIdentifier = ""
+      }
+      sb.append(c)
+      i++
+    }
+    return sb.toString()
   }
 }
 

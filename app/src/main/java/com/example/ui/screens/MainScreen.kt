@@ -763,23 +763,23 @@ private val INFO_CONTROL_FLOW = ProtectionFeatureInfo(
     id = "control_flow_obfuscation",
     title = "Obfuscation",
     fullName = "Control Flow Obfuscation",
-    summary = "Makes your app's code logic very hard for reverse engineers to follow.",
+    summary = "Makes your app's code logic harder for reverse engineers and decompilers to trace.",
     protections = listOf(
-        "Scrambles condition paths and logic flow inside decompilers",
-        "Makes code analysis confusing and time-consuming for attackers",
-        "Keeps your app running smoothly at normal speed",
+        "Inverts conditional branch polarity and flips jump trampolines safely",
+        "Threads branches across goto chains and eliminates linear nop sleds",
+        "Keeps full ART verifier compatibility and normal runtime speed",
     ),
 )
 
 private val INFO_RESOURCE_ENCRYPTION = ProtectionFeatureInfo(
     id = "resource_encryption",
     title = "Resource Encryption",
-    fullName = "App Resource & Data Encryption",
-    summary = "Protects internal app data and configuration files inside the APK.",
+    fullName = "App Assets & Bundle Encryption",
+    summary = "Encrypts all eligible assets including UI artwork, web bundles, configs, and data files.",
     protections = listOf(
-        "Locks packaged JSON, text, web, and data files from extraction",
-        "Prevents outsiders from viewing or copying internal data files",
-        "Keeps media and native features working normally",
+        "Seals packaged images, web assets, JSON, text, and binary data inside dspro_res.bin",
+        "Prevents outsiders from browsing or extracting files from the assets folder",
+        "Unlinks temporary vault descriptors immediately at runtime with zero speed loss",
     ),
 )
 

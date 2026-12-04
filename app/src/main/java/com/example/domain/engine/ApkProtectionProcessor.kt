@@ -307,7 +307,7 @@ class ApkProtectionProcessor(
 
         fun resourceVaultAssetPath(packageName: String): String = RESOURCE_VAULT_ASSET
 
-        private const val CORE_LOADER_CLASS = "com.dspro.core.DsProCoreLoader"
+        private const val CORE_LOADER_CLASS = "com.dspro.core.DsProApplication"
 
         private fun findGuardDescriptorInDex(dexBytes: ByteArray): String? {
             if (DexPatcher.containsAsciiMarker(dexBytes, GUARD_DESCRIPTOR)) {
@@ -921,8 +921,9 @@ class ApkProtectionProcessor(
                         }
                     } else {
                         onStageProgress?.invoke(72, "Writing hardened DEX files...")
+                        var boundEntriesCount = 0
                         if (effectiveInjectGuard && workingGuardDex != null && entryClassCandidates.isNotEmpty()) {
-                            for (candidateDesc in entryClassCandidates) {
+                            for (candidateDesc in entryClassCandidates.distinct()) {
                                 val singleTarget = listOf(candidateDesc)
                                 for (idx in sortedOriginalDex.indices) {
                                     val (dName, dBytes) = sortedOriginalDex[idx]
@@ -935,10 +936,11 @@ class ApkProtectionProcessor(
                                     if (ok) {
                                         sortedOriginalDex[idx] = dName to patchedDex
                                         entryBound = true
+                                        boundEntriesCount++
                                         break
                                     }
                                 }
-                                if (entryBound) break
+                                if (boundEntriesCount >= 6) break
                             }
                         }
                         var maxDexIndex = 0
@@ -1141,8 +1143,22 @@ class ApkProtectionProcessor(
 
         private fun isAssistEncryptableAsset(name: String): Boolean {
             if (!name.startsWith("assets/")) return false
-            return !isProtectedSystemOrEngineAsset(name.lowercase())
+            val lower = name.lowercase()
+            if (isProtectedSystemOrEngineAsset(lower)) return false
+            val fileName = lower.substringAfterLast('/')
+            val dotIdx = fileName.lastIndexOf('.')
+            if (dotIdx <= 0) return true
+            val ext = fileName.substring(dotIdx + 1)
+            return ext in ASSIST_ENCRYPT_EXTENSIONS
         }
+
+        private val ASSIST_ENCRYPT_EXTENSIONS = setOf(
+            "xml", "json", "txt", "properties", "ini", "cfg", "conf",
+            "yaml", "yml", "toml", "csv", "tsv", "zip", "jar", "apk",
+            "db", "sqlite", "sqlite3", "sql", "js", "mjs", "html", "htm",
+            "css", "lua", "sh", "key", "pem", "crt", "cer", "p12", "bks",
+            "env", "dat", "bin", "plist", "proto", "pb",
+        )
 
         fun findPolymorphicSlotOffset(dexBytes: ByteArray, sentinel: ByteArray): Int {
             if (!DexPatcher.isValidDex(dexBytes) || sentinel.size != 32) return -1

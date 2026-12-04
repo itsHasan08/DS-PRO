@@ -439,6 +439,7 @@ object DexPatcher {
 
         // Pass 2: collect valid instruction starts
         val validStarts = BooleanArray(insnsSize)
+        val protectedBranchBoundary = BooleanArray(insnsSize + 1)
         pc = 0
         while (pc < insnsSize) {
             if (payloadMask[pc]) {
@@ -448,6 +449,97 @@ object DexPatcher {
             validStarts[pc] = true
             val width = dalvikInsnWidth(units[pc].toInt() and 0xFF)
             if (pc + width > insnsSize) break
+            pc += width
+        }
+
+        // Collect all try/catch boundaries and existing branch/switch targets so trampoline flips never split a branch target
+        val triesSize = buf.getShort(codeOff + 6).toInt() and 0xFFFF
+        if (triesSize > 0) {
+            val triesOff = insnsByteOff + insnsSize * 2 + (if ((insnsSize and 1) != 0) 2 else 0)
+            if (triesOff + triesSize * 8 <= bytes.size) {
+                for (t in 0 until triesSize) {
+                    val startAddr = buf.getInt(triesOff + t * 8)
+                    val insnCount = buf.getShort(triesOff + t * 8 + 4).toInt() and 0xFFFF
+                    if (startAddr in 0..insnsSize) protectedBranchBoundary[startAddr] = true
+                    val endAddr = startAddr + insnCount
+                    if (endAddr in 0..insnsSize) protectedBranchBoundary[endAddr] = true
+                }
+                val handlersOff = triesOff + triesSize * 8
+                if (handlersOff < bytes.size) {
+                    val hListCount = readUleb128(bytes, handlersOff)
+                    var hPos = hListCount.nextPos
+                    for (h in 0 until hListCount.value) {
+                        if (hPos >= bytes.size) break
+                        val slebSz = readSleb128(bytes, hPos)
+                        hPos = slebSz.nextPos
+                        val pairCount = kotlin.math.abs(slebSz.value)
+                        for (p in 0 until pairCount) {
+                            if (hPos >= bytes.size) break
+                            hPos = readUleb128(bytes, hPos).nextPos
+                            if (hPos >= bytes.size) break
+                            val addrRes = readUleb128(bytes, hPos)
+                            hPos = addrRes.nextPos
+                            if (addrRes.value in 0..insnsSize) protectedBranchBoundary[addrRes.value] = true
+                        }
+                        if (slebSz.value <= 0 && hPos < bytes.size) {
+                            val catchAllRes = readUleb128(bytes, hPos)
+                            hPos = catchAllRes.nextPos
+                            if (catchAllRes.value in 0..insnsSize) protectedBranchBoundary[catchAllRes.value] = true
+                        }
+                    }
+                }
+            }
+        }
+
+        pc = 0
+        while (pc < insnsSize) {
+            if (payloadMask[pc]) {
+                pc++
+                continue
+            }
+            val unit = units[pc].toInt() and 0xFFFF
+            val op = unit and 0xFF
+            val width = dalvikInsnWidth(op)
+            if (pc + width > insnsSize) break
+            when {
+                op == 0x28 -> {
+                    val tgt = pc + (units[pc].toInt() shr 8)
+                    if (tgt in 0..insnsSize) protectedBranchBoundary[tgt] = true
+                }
+                op == 0x29 || op in 0x32..0x3d -> {
+                    if (pc + 1 < insnsSize) {
+                        val tgt = pc + units[pc + 1].toInt()
+                        if (tgt in 0..insnsSize) protectedBranchBoundary[tgt] = true
+                    }
+                }
+                op == 0x2a -> {
+                    if (pc + 2 < insnsSize) {
+                        val tgt = pc + ((units[pc + 1].toInt() and 0xFFFF) or (units[pc + 2].toInt() shl 16))
+                        if (tgt in 0..insnsSize) protectedBranchBoundary[tgt] = true
+                    }
+                }
+                (op == 0x2b || op == 0x2c) && pc + 2 < insnsSize -> {
+                    val pOff = pc + ((units[pc + 1].toInt() and 0xFFFF) or (units[pc + 2].toInt() shl 16))
+                    if (pOff in 0 until (insnsSize - 1)) {
+                        val ident = units[pOff].toInt() and 0xFFFF
+                        val sz = units[pOff + 1].toInt() and 0xFFFF
+                        if (ident == 0x0100 && pOff + 4 + sz * 2 <= insnsSize) {
+                            for (k in 0 until sz) {
+                                val rel = (units[pOff + 4 + k * 2].toInt() and 0xFFFF) or (units[pOff + 5 + k * 2].toInt() shl 16)
+                                val tgt = pc + rel
+                                if (tgt in 0..insnsSize) protectedBranchBoundary[tgt] = true
+                            }
+                        } else if (ident == 0x0200 && pOff + 2 + sz * 4 <= insnsSize) {
+                            val targetsBase = pOff + 2 + sz * 2
+                            for (k in 0 until sz) {
+                                val rel = (units[targetsBase + k * 2].toInt() and 0xFFFF) or (units[targetsBase + 1 + k * 2].toInt() shl 16)
+                                val tgt = pc + rel
+                                if (tgt in 0..insnsSize) protectedBranchBoundary[tgt] = true
+                            }
+                        }
+                    }
+                }
+            }
             pc += width
         }
 
@@ -471,6 +563,7 @@ object DexPatcher {
             ) {
                 units[pc] = 0x0128.toShort()
                 buf.putShort(insnsByteOff + pc * 2, units[pc])
+                if (!protectedBranchBoundary[pc + 1]) protectedBranchBoundary[pc + 1] = true
                 changed++
             }
             val width = dalvikInsnWidth(op)
@@ -478,7 +571,85 @@ object DexPatcher {
             pc += width
         }
 
-        // Pass 3B: thread conditional/unconditional branch targets across goto trampolines
+        // Pass 3B: conditional branch polarity inversion + trampoline flip (if-cc +3; goto +T -> if-!cc +(2+T); goto +1)
+        pc = 0
+        while (pc < insnsSize) {
+            if (payloadMask[pc]) {
+                pc++
+                continue
+            }
+            val unit = units[pc].toInt() and 0xFFFF
+            val op = unit and 0xFF
+            val width = dalvikInsnWidth(op)
+            if (pc + width > insnsSize) break
+
+            if (op in 0x32..0x3d && (pc + 2) < insnsSize) {
+                val ifRel = units[pc + 1].toInt()
+                val nextPc = pc + 2
+                if (!payloadMask[nextPc] && validStarts[nextPc] && !protectedBranchBoundary[nextPc]) {
+                    val nextUnit = units[nextPc].toInt() and 0xFFFF
+                    val nextOp = nextUnit and 0xFF
+                    if (ifRel == 3 && nextOp == 0x28) {
+                        val gotoRel = units[nextPc].toInt() shr 8
+                        val skipTarget = nextPc + 1
+                        val falseTarget = nextPc + gotoRel
+                        val invertedRel = falseTarget - pc
+                        if (gotoRel != 1 &&
+                            skipTarget in 0 until insnsSize &&
+                            validStarts[skipTarget] &&
+                            !payloadMask[skipTarget] &&
+                            falseTarget in 0 until insnsSize &&
+                            validStarts[falseTarget] &&
+                            !payloadMask[falseTarget] &&
+                            invertedRel in -32768..32767 &&
+                            invertedRel != 0 &&
+                            invertedRel != 2
+                        ) {
+                            val invertedOp = op xor 1
+                            units[pc] = ((unit and 0xFF00) or invertedOp).toShort()
+                            units[pc + 1] = invertedRel.toShort()
+                            units[nextPc] = 0x0128.toShort()
+                            buf.putShort(insnsByteOff + pc * 2, units[pc])
+                            buf.putShort(insnsByteOff + (pc + 1) * 2, units[pc + 1])
+                            buf.putShort(insnsByteOff + nextPc * 2, units[nextPc])
+                            protectedBranchBoundary[falseTarget] = true
+                            protectedBranchBoundary[skipTarget] = true
+                            changed += 2
+                        }
+                    } else if (ifRel == 4 && nextOp == 0x29 && (nextPc + 1) < insnsSize) {
+                        val gotoRel16 = units[nextPc + 1].toInt()
+                        val skipTarget = nextPc + 2
+                        val falseTarget = nextPc + gotoRel16
+                        val invertedRel = falseTarget - pc
+                        if (gotoRel16 != 2 &&
+                            skipTarget in 0 until insnsSize &&
+                            validStarts[skipTarget] &&
+                            !payloadMask[skipTarget] &&
+                            falseTarget in 0 until insnsSize &&
+                            validStarts[falseTarget] &&
+                            !payloadMask[falseTarget] &&
+                            invertedRel in -32768..32767 &&
+                            invertedRel != 0 &&
+                            invertedRel != 2
+                        ) {
+                            val invertedOp = op xor 1
+                            units[pc] = ((unit and 0xFF00) or invertedOp).toShort()
+                            units[pc + 1] = invertedRel.toShort()
+                            units[nextPc + 1] = 2.toShort()
+                            buf.putShort(insnsByteOff + pc * 2, units[pc])
+                            buf.putShort(insnsByteOff + (pc + 1) * 2, units[pc + 1])
+                            buf.putShort(insnsByteOff + (nextPc + 1) * 2, units[nextPc + 1])
+                            protectedBranchBoundary[falseTarget] = true
+                            protectedBranchBoundary[skipTarget] = true
+                            changed += 2
+                        }
+                    }
+                }
+            }
+            pc += width
+        }
+
+        // Pass 3C: thread conditional/unconditional branch targets across goto trampolines
         pc = 0
         while (pc < insnsSize) {
             if (payloadMask[pc]) {

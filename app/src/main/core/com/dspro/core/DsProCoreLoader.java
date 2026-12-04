@@ -422,6 +422,7 @@ final class DsProCoreLoader {
                             fos.flush();
                         }
                         pfd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY);
+                        tmp.delete();
                         cachedResourcesLoader = Api30.loadFromPfd(pfd);
                         mountedApi30 = cachedResourcesLoader != null;
                     } catch (Throwable ignored) {
@@ -692,7 +693,7 @@ final class DsProCoreLoader {
         try {
             ClassLoader cl = activeClassLoader != null ? activeClassLoader : DsProCoreLoader.class.getClassLoader();
             Class<?> guardCls = Class.forName(getGuardProviderClassName(), false, cl);
-            Method m = guardCls.getDeclaredMethod("isGuardWatchdogStarted");
+            Method m = guardCls.getDeclaredMethod(/*O*/"_w"/*O*/);
             m.setAccessible(true);
             return Boolean.TRUE.equals(m.invoke(null));
         } catch (Throwable ignored) {
@@ -1422,17 +1423,34 @@ final class DsProCoreLoader {
         }
     }
 
-    private static boolean hasTracerAttached() {
-        try (BufferedReader reader = new BufferedReader(new FileReader(/*O*/"/proc/self/status"/*O*/))) {
+    private static boolean readStatusTracerNonZero(File statusFile) {
+        try (BufferedReader reader = new BufferedReader(new FileReader(statusFile))) {
             String line;
             String prefix = /*O*/"TracerPid:"/*O*/;
             while ((line = reader.readLine()) != null) {
                 if (line.startsWith(prefix)) {
                     String val = line.substring(prefix.length()).trim();
-                    if (!"0".equals(val) && !val.isEmpty()) {
+                    return !"0".equals(val) && !val.isEmpty();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean hasTracerAttached() {
+        if (readStatusTracerNonZero(new File(/*O*/"/proc/self/status"/*O*/))) {
+            return true;
+        }
+        try {
+            File taskDir = new File(/*O*/"/proc/self/task"/*O*/);
+            File[] tasks = taskDir.listFiles();
+            if (tasks != null) {
+                for (File t : tasks) {
+                    File st = new File(t, /*O*/"status"/*O*/);
+                    if (st.isFile() && readStatusTracerNonZero(st)) {
                         return true;
                     }
-                    break;
                 }
             }
         } catch (Throwable ignored) {
@@ -1500,6 +1518,14 @@ final class DsProCoreLoader {
                 || lowerCmd.contains(/*O*/"dexdumper"/*O*/)) {
                 return true;
             }
+        }
+        if (containsInFile(/*O*/"/proc/self/mountinfo"/*O*/,
+                /*O*/"/virtual/"/*O*/, /*O*/"blackbox"/*O*/, /*O*/"blackdex"/*O*/,
+                /*O*/"virtualapp"/*O*/, /*O*/"dualspace"/*O*/, /*O*/"cloneapp"/*O*/, /*O*/"parallel.space"/*O*/)
+            || containsInFile(/*O*/"/proc/self/cgroup"/*O*/,
+                /*O*/"blackbox"/*O*/, /*O*/"blackdex"/*O*/, /*O*/"virtualapp"/*O*/,
+                /*O*/"cloneapp"/*O*/, /*O*/"dualspace"/*O*/, /*O*/"gbox"/*O*/)) {
+            return true;
         }
         return false;
     }
@@ -1610,10 +1636,70 @@ final class DsProCoreLoader {
                 }
             } catch (Throwable ignored) {
             }
+            if (hasNativeHookedNamedMethod(System.class, /*O*/"loadLibrary"/*O*/)
+                || hasNativeHookedNamedMethod(Runtime.class, /*O*/"loadLibrary0"/*O*/)) {
+                return true;
+            }
+            try {
+                Class<?> dplCls = Class.forName(/*O*/"dalvik.system.DexPathList"/*O*/);
+                if (hasNativeHookedNamedMethod(dplCls, /*O*/"makeInMemoryDexElements"/*O*/)
+                    || hasNativeHookedNamedMethod(dplCls, /*O*/"makeDexElements"/*O*/)) {
+                    return true;
+                }
+            } catch (Throwable ignored) {
+            }
+            if (hasSuspiciousPreloadEnv() || hasSuspiciousClassLoaderChain()) {
+                return true;
+            }
         } catch (Throwable ignored) {
         }
         if (checkCurrentStack && hasSuspiciousFrames(Thread.currentThread().getStackTrace())) {
             return true;
+        }
+        return false;
+    }
+
+    private static boolean hasNativeHookedNamedMethod(Class<?> cls, String name) {
+        try {
+            for (Method m : cls.getDeclaredMethods()) {
+                if (name.equals(m.getName()) && Modifier.isNative(m.getModifiers())) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private static boolean hasSuspiciousPreloadEnv() {
+        String ldPreload = safeLower(System.getenv(/*O*/"LD_PRELOAD"/*O*/));
+        String clsPath = safeLower(System.getenv(/*O*/"CLASSPATH"/*O*/));
+        String combined = ldPreload + " " + clsPath;
+        return combined.contains(/*O*/"frida"/*O*/)
+            || combined.contains(/*O*/"gadget"/*O*/)
+            || combined.contains(/*O*/"xposed"/*O*/)
+            || combined.contains(/*O*/"lsposed"/*O*/)
+            || combined.contains(/*O*/"lspatch"/*O*/)
+            || combined.contains(/*O*/"edhooker"/*O*/)
+            || combined.contains(/*O*/"substrate"/*O*/);
+    }
+
+    private static boolean hasSuspiciousClassLoaderChain() {
+        ClassLoader cl = DsProCoreLoader.class.getClassLoader();
+        int depth = 0;
+        while (cl != null && depth < 12) {
+            String name = safeLower(cl.getClass().getName());
+            if (name.contains(/*O*/"xposed"/*O*/)
+                || name.contains(/*O*/"lsposed"/*O*/)
+                || name.contains(/*O*/"lspatch"/*O*/)
+                || name.contains(/*O*/"blackbox"/*O*/)
+                || name.contains(/*O*/"blackdex"/*O*/)
+                || name.contains(/*O*/"sandhook"/*O*/)
+                || name.contains(/*O*/"frida"/*O*/)) {
+                return true;
+            }
+            cl = cl.getParent();
+            depth++;
         }
         return false;
     }
@@ -1681,6 +1767,7 @@ final class DsProCoreLoader {
                     || containsIgnoreCase(line, /*O*/"linjector"/*O*/)
                     || containsIgnoreCase(line, /*O*/"lspatch"/*O*/)
                     || containsIgnoreCase(line, /*O*/"liblspatch"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:lspatch"/*O*/)
                     || containsIgnoreCase(line, /*O*/"sigbypass"/*O*/)
                     || containsIgnoreCase(line, /*O*/"blackdex"/*O*/)
                     || containsIgnoreCase(line, /*O*/"blackbox"/*O*/)
@@ -1699,13 +1786,24 @@ final class DsProCoreLoader {
                     || containsIgnoreCase(line, /*O*/"np_hook"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libsubstrate"/*O*/)
                     || containsIgnoreCase(line, /*O*/"zygisk"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:zygisk"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libriru"/*O*/)
                     || containsIgnoreCase(line, /*O*/"shamiko"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"memfd:shamiko"/*O*/)
                     || containsIgnoreCase(line, /*O*/"lsposed"/*O*/)
                     || containsIgnoreCase(line, /*O*/"lspd"/*O*/)
                     || containsIgnoreCase(line, /*O*/"edxposed"/*O*/)
                     || containsIgnoreCase(line, /*O*/"xposedbridge"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libxposed"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"liblsplant"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"lsplant"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libshadowhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"shadowhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libbytehook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"bytehook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libxhook"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libandfix"/*O*/)
+                    || containsIgnoreCase(line, /*O*/"libartfix"/*O*/)
                     || containsIgnoreCase(line, /*O*/"sandhook"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libyahfa"/*O*/)
                     || containsIgnoreCase(line, /*O*/"libpine"/*O*/)
