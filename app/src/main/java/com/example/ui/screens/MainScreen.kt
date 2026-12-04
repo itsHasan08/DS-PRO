@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -56,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -114,6 +116,15 @@ private data class MainChromeState(
     val isRefreshing: Boolean,
     val config: ProtectionConfig,
     val isStartEnabled: Boolean,
+)
+
+@Immutable
+private data class PipelineScrollTrigger(
+    val isActive: Boolean,
+    val isProcessing: Boolean,
+    val stepCount: Int,
+    val hasResult: Boolean,
+    val isExported: Boolean,
 )
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -349,6 +360,15 @@ fun MainScreen(
                                 onExportClick = onLaunchExport,
                             )
                         }
+
+                        // 5. Bottom scroll anchor so auto-scroll reveals Save APK completely
+                        item(
+                            key = "bottom_anchor",
+                            span = { GridItemSpan(maxLineSpan) },
+                            contentType = { "anchor" },
+                        ) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
                     }
                 }
             }
@@ -389,14 +409,35 @@ private fun MainSideEffects(
         onConsumeToast(event.id)
     }
 
-    val shouldScrollToBottom by remember(uiStateFlow) {
-        uiStateFlow.map { it.isProcessing || it.runResult != null }.distinctUntilChanged()
-    }.collectAsStateWithLifecycle(initialValue = false)
+    val scrollTrigger by remember(uiStateFlow) {
+        uiStateFlow.map { state ->
+            PipelineScrollTrigger(
+                isActive = state.isProcessing || state.runResult != null,
+                isProcessing = state.isProcessing,
+                stepCount = state.steps.size,
+                hasResult = state.runResult != null,
+                isExported = state.isExported,
+            )
+        }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = PipelineScrollTrigger(
+            isActive = false,
+            isProcessing = false,
+            stepCount = 0,
+            hasResult = false,
+            isExported = false,
+        ),
+    )
 
-    LaunchedEffect(shouldScrollToBottom) {
-        if (shouldScrollToBottom) {
+    LaunchedEffect(scrollTrigger) {
+        if (scrollTrigger.isActive) {
+            withFrameNanos { }
+            withFrameNanos { }
             val lastIdx = (gridState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
             gridState.animateScrollToItem(lastIdx)
+            if (gridState.canScrollForward) {
+                gridState.animateScrollToItem(lastIdx)
+            }
         }
     }
 
@@ -512,9 +553,9 @@ private fun ApkSelectorCard(
                             contentColor = if (isProtected) SuccessEmerald else WarningAmber,
                             icon = if (isProtected) Icons.Filled.VerifiedUser else Icons.Outlined.Shield,
                         )
-                        if (hasIdentifier) {
+                        selectedApk.protectionIdentifier?.takeIf { it.isNotBlank() }?.let { identifier ->
                             StatusPill(
-                                text = selectedApk.protectionIdentifier!!,
+                                text = identifier,
                                 containerColor = SuccessTint,
                                 contentColor = SuccessEmerald,
                             )

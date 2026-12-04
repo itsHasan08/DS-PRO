@@ -494,9 +494,9 @@ fun ProtectionPipelineCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(bannerBg)
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -604,7 +604,7 @@ fun ProtectionPipelineCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                 ) {
                     steps.forEachIndexed { index, step ->
                         key(step.id) {
@@ -629,8 +629,8 @@ fun ProtectionPipelineCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(SectionGrey)
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (isExported) {
                         Surface(
@@ -941,7 +941,7 @@ private fun PipelineTimelineStep(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(bottom = if (isLast) 2.dp else 12.dp),
+                .padding(bottom = if (isLast) 2.dp else 9.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(

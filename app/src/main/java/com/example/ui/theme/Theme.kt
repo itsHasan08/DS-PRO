@@ -1,11 +1,16 @@
 package com.example.ui.theme
 
+import android.app.Activity
+import android.os.Build
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 
 private val DsProLightColorScheme = lightColorScheme(
     primary = ProBlue,
@@ -50,6 +55,28 @@ val DsProShapes = Shapes(
 fun DsProTheme(
     content: @Composable () -> Unit,
 ) {
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window
+            if (window != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    view.isForceDarkAllowed = false
+                    window.decorView.isForceDarkAllowed = false
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                        @Suppress("DEPRECATION")
+                        window.isStatusBarContrastEnforced = false
+                    }
+                    window.isNavigationBarContrastEnforced = false
+                }
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = true
+                    isAppearanceLightNavigationBars = true
+                }
+            }
+        }
+    }
+
     MaterialTheme(
         colorScheme = DsProLightColorScheme,
         typography = Typography,

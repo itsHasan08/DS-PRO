@@ -13,6 +13,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.core.view.WindowCompat
 import com.example.domain.engine.ApkAnalyzerEngine
 import com.example.domain.engine.ApkFileStorageService
 import com.example.domain.engine.ApkProtectionProcessor
@@ -44,9 +45,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(Color.WHITE, Color.WHITE),
-            navigationBarStyle = SystemBarStyle.light(Color.WHITE, Color.WHITE),
+            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
         )
+        enforceLightSystemBars()
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         negotiateHighestSupportedRefreshRate()
         setContent {
@@ -54,17 +56,41 @@ class MainActivity : ComponentActivity() {
                 MainScreen(viewModel = viewModel)
             }
         }
+        window.decorView.post { enforceLightSystemBars() }
     }
 
     override fun onResume() {
         super.onResume()
+        enforceLightSystemBars()
         negotiateHighestSupportedRefreshRate()
         displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enforceLightSystemBars()
+        }
     }
 
     override fun onPause() {
         displayManager?.unregisterDisplayListener(displayListener)
         super.onPause()
+    }
+
+    private fun enforceLightSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.decorView.isForceDarkAllowed = false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                @Suppress("DEPRECATION")
+                window.isStatusBarContrastEnforced = false
+            }
+            window.isNavigationBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
     }
 
     private fun negotiateHighestSupportedRefreshRate() {
