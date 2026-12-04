@@ -169,13 +169,14 @@ class ApkProtectionProcessor(
             )
         }
 
-        if (config.disableDebuggable || config.requiresGuardDex || config.requiresCoreDexContainer) {
+        if (config.disableDebuggable || config.requiresGuardDex || config.requiresCoreDexContainer || stats.protectionIdentifierEmbedded) {
             val manifestActions = buildList {
-                if (stats.coreProtectionInjected) add("Stealth ComponentFactory + Application")
+                if (stats.coreProtectionInjected) add("DsProComponentFactory + DsProApplication")
                 if (stats.debuggableDisabled) add("Block Debug (debuggable=false)")
-                if (stats.guardProviderInjected) add("<provider> Stealth Guard")
+                if (stats.guardProviderInjected) add("<provider> DsProGuardProvider")
                 if (stats.playQueriesInjected) add("<queries> Play Store/GMS")
                 if (stats.captureQueriesInjected) add("<queries> Anti-Capture")
+                if (stats.protectionIdentifierEmbedded) add("ID (${AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE})")
             }
             if (manifestActions.isNotEmpty()) {
                 steps += ProtectionStepResult(
@@ -312,78 +313,7 @@ class ApkProtectionProcessor(
 
         fun resourceVaultAssetPath(packageName: String): String = RESOURCE_VAULT_ASSET
 
-        private data class StealthIdentity(
-            val guardProviderClass: String,
-            val guardProviderDescriptor: String,
-            val guardAuthority: String,
-            val coreAppClass: String,
-            val coreFactoryClass: String,
-            val coreLoaderClass: String,
-            val guardReplacements: Map<String, String>,
-            val coreReplacements: Map<String, String>,
-        )
-
-        private fun randLowerNoDspro(rng: SecureRandom, len: Int): String {
-            val chars = "abcdefghijklmnopqrstuvwxyz"
-            while (true) {
-                val sb = StringBuilder(len)
-                for (i in 0 until len) sb.append(chars[rng.nextInt(chars.length)])
-                val s = sb.toString()
-                if (!s.contains("dspro") && !s.contains("ds")) return s
-            }
-        }
-
-        private fun randAlphaNum(rng: SecureRandom, len: Int): String {
-            val chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-            val sb = StringBuilder(len)
-            for (i in 0 until len) sb.append(chars[rng.nextInt(chars.length)])
-            return sb.toString()
-        }
-
-        private fun generateStealthIdentity(rng: SecureRandom, packageName: String): StealthIdentity {
-            // Equal-length, MUTF-8 sort-order-preserving stealth names (zero "dspro" markers):
-            // "com/dspro/guard/" (16) -> "com/" + 5 + "/" + 5 + "/"
-            val gPkgSlash = "com/${randLowerNoDspro(rng, 5)}/${randLowerNoDspro(rng, 5)}/"
-            // "DsProGuardProvider" (18) -> "A" + 17
-            val gSimple = "A${randAlphaNum(rng, 17)}"
-            val gClass = "${gPkgSlash.replace('/', '.')}$gSimple"
-            val gDesc = "L${gPkgSlash}$gSimple;"
-
-            // "com/dspro/core/" (15) -> "com/" + 5 + "/" + 4 + "/"
-            val cPkgSlash = "com/${randLowerNoDspro(rng, 5)}/${randLowerNoDspro(rng, 4)}/"
-            // Strict ASCII order Aa < Ca < Ea < Ga preserves string_ids/type_ids sort order:
-            val cAppSimple = "Aa${randAlphaNum(rng, 14)}" // 16
-            val cFactorySimple = "Ca${randAlphaNum(rng, 19)}" // 21
-            val cLoaderSimple = "Ea${randAlphaNum(rng, 13)}" // 15
-            val cHostSimple = "Ga${randAlphaNum(rng, 18)}" // 20
-            // "ResourceBridgeClassLoader" (25) -> "ResourceD" (between 'B' and 's') + 16
-            val cBridgeSimple = "ResourceD${randAlphaNum(rng, 16)}"
-
-            val cPkgDot = cPkgSlash.replace('/', '.')
-            val cleanPkg = packageName.takeIf { it.isNotBlank() && it != "unknown.package" } ?: "com.app.runtime"
-            val gAuth = "$cleanPkg.${randLowerNoDspro(rng, 4)}_${randLowerNoDspro(rng, 4)}.provider"
-
-            return StealthIdentity(
-                guardProviderClass = gClass,
-                guardProviderDescriptor = gDesc,
-                guardAuthority = gAuth,
-                coreAppClass = "$cPkgDot$cAppSimple",
-                coreFactoryClass = "$cPkgDot$cFactorySimple",
-                coreLoaderClass = "$cPkgDot$cLoaderSimple",
-                guardReplacements = linkedMapOf(
-                    "com/dspro/guard/" to gPkgSlash,
-                    "DsProGuardProvider" to gSimple,
-                ),
-                coreReplacements = linkedMapOf(
-                    "com/dspro/core/" to cPkgSlash,
-                    "DsProApplication" to cAppSimple,
-                    "DsProComponentFactory" to cFactorySimple,
-                    "DsProCoreLoader" to cLoaderSimple,
-                    "DsProHostClassLoader" to cHostSimple,
-                    "ResourceBridgeClassLoader" to cBridgeSimple,
-                ),
-            )
-        }
+        private const val CORE_LOADER_CLASS = "com.dspro.core.DsProCoreLoader"
 
         private fun findGuardDescriptorInDex(dexBytes: ByteArray): String? {
             if (DexPatcher.containsAsciiMarker(dexBytes, GUARD_DESCRIPTOR)) {
@@ -582,7 +512,7 @@ class ApkProtectionProcessor(
                         analysis.packageName.takeIf { it.isNotBlank() && it != "unknown.package" }.orEmpty()
                     }
                     val rng = SecureRandom()
-                    val stealth = generateStealthIdentity(rng, effectivePackageName)
+                    val guardAuthority = "${effectivePackageName.ifBlank { "app" }}.dspro.guard"
                     val guardAssetName = guardConfigAssetPath(effectivePackageName)
                     val coreAssetName = coreContainerAssetPath(effectivePackageName)
                     val resAssetName = resourceVaultAssetPath(effectivePackageName)
@@ -849,7 +779,7 @@ class ApkProtectionProcessor(
                         )
                     }
                     val effectiveInjectGuard = config.requiresRuntimeGuard || (!config.requiresCoreDexContainer && shouldWriteResourceVault)
-                    val hasLegacyIdentifier = manifestSummary?.protectionIdentifier != null
+                    val shouldEmbedIdentifier = config.activeToggleCount > 0
                     val hasTestOnlyFlag = AxmlManifestPatcher.hasTestOnlyTrue(rawManifest)
                     var entryClassCandidates: List<String> = emptyList()
                     val finalManifest = if (
@@ -858,7 +788,7 @@ class ApkProtectionProcessor(
                         config.requiresCoreDexContainer ||
                         config.deviceCertificate ||
                         config.antiTampering ||
-                        hasLegacyIdentifier ||
+                        shouldEmbedIdentifier ||
                         hasTestOnlyFlag
                     ) {
                         val patchResult = AxmlManifestPatcher.patch(
@@ -869,14 +799,14 @@ class ApkProtectionProcessor(
                                 enableCoreProtection = config.requiresCoreDexContainer,
                                 ensurePlayQueries = config.deviceCertificate,
                                 ensureCaptureQueries = config.antiTampering,
-                                protectionIdentifier = "",
+                                protectionIdentifier = if (shouldEmbedIdentifier) AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE else "",
                                 packageName = effectivePackageName,
-                                guardProviderClass = stealth.guardProviderClass,
-                                guardAuthority = stealth.guardAuthority,
-                                coreAppClass = stealth.coreAppClass,
-                                coreFactoryClass = stealth.coreFactoryClass,
+                                guardProviderClass = AxmlManifestPatcher.GUARD_PROVIDER_CLASS,
+                                guardAuthority = guardAuthority,
+                                coreAppClass = AxmlManifestPatcher.CORE_APP_CLASS,
+                                coreFactoryClass = AxmlManifestPatcher.CORE_FACTORY_CLASS,
                                 clearTestOnly = true,
-                                removeProtectionIdentifier = hasLegacyIdentifier,
+                                removeProtectionIdentifier = false,
                                 replaceGuardProviderClass = previousGuardClass.orEmpty(),
                             ),
                         )
@@ -908,12 +838,12 @@ class ApkProtectionProcessor(
                     val candidateMixSeed = ByteArray(32).also { rng.nextBytes(it) }
 
                     var workingCoreDex = if (config.requiresCoreDexContainer && coreDexBytes != null) {
-                        DexPatcher.renameDescriptorsInPlace(coreDexBytes, stealth.coreReplacements)
+                        coreDexBytes
                     } else {
                         null
                     }
                     var workingGuardDex = if (effectiveInjectGuard && guardDexBytes != null) {
-                        DexPatcher.renameDescriptorsInPlace(guardDexBytes, stealth.guardReplacements)
+                        guardDexBytes
                     } else {
                         null
                     }
@@ -1039,7 +969,7 @@ class ApkProtectionProcessor(
                             encryptStrings = config.stringEncryption,
                             dexIntegrityEnabled = config.dexIntegrityProtection,
                             antiTamperingEnabled = config.antiTampering,
-                            guardProviderClass = if (effectiveInjectGuard) stealth.guardProviderClass else "",
+                            guardProviderClass = if (effectiveInjectGuard) AxmlManifestPatcher.GUARD_PROVIDER_CLASS else "",
                             coreDexSha256 = coreDexSha256,
                             guardDexSha256 = guardDexSha256,
                             manifestSha256 = manifestSha256,
@@ -1089,7 +1019,7 @@ class ApkProtectionProcessor(
                                     val (patchedDex, ok) = DexPatcher.bindEntryToGuard(
                                         dexBytes = dBytes,
                                         targetClassDescriptors = singleTarget,
-                                        guardClassDescriptor = stealth.guardProviderDescriptor,
+                                        guardClassDescriptor = GUARD_DESCRIPTOR,
                                         bootMethodName = "_b",
                                     )
                                     if (ok) {
@@ -1187,7 +1117,7 @@ class ApkProtectionProcessor(
                             manifestSha256 = manifestSha256,
                             integrityEntries = integrityLines,
                             dexIntegrityEntries = dexIntegrityLines,
-                            coreLoaderClass = if (config.requiresCoreDexContainer) stealth.coreLoaderClass else "NONE",
+                            coreLoaderClass = if (config.requiresCoreDexContainer) CORE_LOADER_CLASS else "NONE",
                         )
                         writeZipBytes(countingOut, zipOut, written, guardAssetName, encryptedPolicyBytes, keepStored = true)
                     } else preservedGuardPolicyBytes?.let { existingGuard ->
@@ -1645,7 +1575,7 @@ class ApkProtectionProcessor(
             val zipOutBytes = ByteArrayOutputStream()
             val innerCountingOut = CountingOutputStream(zipOutBytes)
             val innerWritten = hashSetOf<String>()
-            val vaultPkg = "${packageName.ifBlank { "com.app.resources" }}.resvault"
+            val vaultPkg = "${packageName.ifBlank { "com.dspro.vault" }}.resvault"
             val vaultManifest = AxmlManifestPatcher.buildMinimalManifestForTest(
                 packageName = vaultPkg,
                 debuggable = null,

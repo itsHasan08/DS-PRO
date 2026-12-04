@@ -937,9 +937,7 @@ class ExampleUnitTest {
                 assertEquals("S1", metaLines[7].trim()) // string encryption enabled
                 assertEquals(2, metaLines[8].trim().split(",").size) // 2 inner DEX SHA-256 digests
                 assertEquals("M1", metaLines[9].trim()) // pre-decrypt zero-delay anti-capture enabled
-                val stealthGuardInCoreMeta = metaLines[10].trim()
-                assertTrue(stealthGuardInCoreMeta.isNotEmpty())
-                assertFalse(stealthGuardInCoreMeta.contains("dspro", ignoreCase = true))
+                assertEquals(AxmlManifestPatcher.GUARD_PROVIDER_CLASS, metaLines[10].trim())
                 assertEquals(2, decryptedList.size)
                 assertArrayEquals(appDex1, decryptedList[0])
                 assertArrayEquals(DexPatcher.obfuscateControlFlow(appDex2).first, decryptedList[1])
@@ -954,9 +952,7 @@ class ExampleUnitTest {
                 val guardLines = decryptGuardPolicy(outZip, "com.demo.app")
                 // 1 + 16 + 32 + 64 + 256 + 512 + 1024 = 1905
                 assertEquals("1905", guardLines[0])
-                val stealthCoreLoader = guardLines[1]
-                assertTrue(stealthCoreLoader != "NONE" && stealthCoreLoader.isNotBlank())
-                assertFalse(stealthCoreLoader.contains("dspro", ignoreCase = true))
+                assertEquals("com.dspro.core.DsProCoreLoader", guardLines[1].trim())
                 assertEquals("7", guardLines[2])
                 val dexCountLine = guardLines[3 + 7]
                 assertEquals("2", dexCountLine)
@@ -965,15 +961,14 @@ class ExampleUnitTest {
 
                 val patchedManifest = outZip.getInputStream(outZip.getEntry("AndroidManifest.xml")).readBytes()
                 val (appName, factoryName) = AxmlManifestPatcher.inspectCoreForTest(patchedManifest)
-                assertTrue(appName.isNotBlank() && appName != AxmlManifestPatcher.CORE_APP_CLASS)
-                assertTrue(factoryName.isNotBlank() && factoryName != AxmlManifestPatcher.CORE_FACTORY_CLASS)
-                assertFalse(appName.contains("dspro", ignoreCase = true))
-                assertFalse(factoryName.contains("dspro", ignoreCase = true))
-                assertEquals(appName.substringBeforeLast('.'), stealthCoreLoader.substringBeforeLast('.'))
+                assertEquals(AxmlManifestPatcher.CORE_APP_CLASS, appName)
+                assertEquals(AxmlManifestPatcher.CORE_FACTORY_CLASS, factoryName)
                 val providers = AxmlManifestPatcher.inspectProviderNamesForTest(patchedManifest)
-                assertEquals(listOf(stealthGuardInCoreMeta), providers)
-                assertFalse(DexPatcher.containsAsciiMarker(patchedManifest, "DS 专业版"))
-                assertNull(AxmlManifestPatcher.inspectSecuritySummary(patchedManifest)?.protectionIdentifier)
+                assertEquals(listOf(AxmlManifestPatcher.GUARD_PROVIDER_CLASS), providers)
+                assertEquals(
+                    AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE,
+                    AxmlManifestPatcher.inspectSecuritySummary(patchedManifest)?.protectionIdentifier,
+                )
                 val queries = AxmlManifestPatcher.inspectPlayQueriesForTest(patchedManifest)
                 assertTrue(queries.contains("com.android.vending"))
                 assertTrue(queries.contains("com.google.android.gms"))
@@ -1096,7 +1091,7 @@ class ExampleUnitTest {
             assertTrue(stats.dexDebugItemsCleared > 0)
             assertTrue(stats.integrityCount > 0)
             assertEquals(2, stats.dexIntegrityCount)
-            assertFalse(stats.protectionIdentifierEmbedded)
+            assertTrue(stats.protectionIdentifierEmbedded)
 
             val (valid, msg) = ApkProtectionProcessor.verifyOutputApk(outApk)
             assertTrue(msg, valid)
@@ -1108,29 +1103,23 @@ class ExampleUnitTest {
                 assertEquals(false, bkp) // source app manifest already has allowBackup="false"
 
                 val (shellApp, shellFactory) = AxmlManifestPatcher.inspectCoreForTest(manifestBytes)
-                assertTrue(shellApp.isNotBlank() && shellApp != AxmlManifestPatcher.CORE_APP_CLASS)
-                assertTrue(shellFactory.isNotBlank() && shellFactory != AxmlManifestPatcher.CORE_FACTORY_CLASS)
-                assertFalse(shellApp.contains("dspro", ignoreCase = true))
-                assertFalse(shellFactory.contains("dspro", ignoreCase = true))
+                assertEquals(AxmlManifestPatcher.CORE_APP_CLASS, shellApp)
+                assertEquals(AxmlManifestPatcher.CORE_FACTORY_CLASS, shellFactory)
 
                 val (metaLines, decryptedDexes) = decryptCorePayloads(zip, "com.dspro.protection", coreBytes, guardBytes)
                 assertEquals("androidx.core.app.CoreComponentFactory", metaLines[2].trim())
                 assertEquals("1", metaLines[4].trim())
                 assertEquals("S1", metaLines[7].trim())
                 assertEquals("M1", metaLines[9].trim())
-                val stealthGuardClass = metaLines[10].trim()
-                assertTrue(stealthGuardClass.isNotBlank() && !stealthGuardClass.contains("dspro", ignoreCase = true))
+                assertEquals(AxmlManifestPatcher.GUARD_PROVIDER_CLASS, metaLines[10].trim())
                 val providers = AxmlManifestPatcher.inspectProviderNamesForTest(manifestBytes)
-                assertEquals(stealthGuardClass, providers.firstOrNull())
-                assertTrue(providers.none { it.contains("dspro", ignoreCase = true) })
+                assertEquals(AxmlManifestPatcher.GUARD_PROVIDER_CLASS, providers.firstOrNull())
                 assertEquals(stats.encryptedDexCount, decryptedDexes.size)
                 decryptedDexes.forEach { assertTrue(DexPatcher.isValidDex(it)) }
 
                 val summary = AxmlManifestPatcher.inspectSecuritySummary(manifestBytes)
                 assertTrue(summary != null && !summary.isDebuggable)
-                assertNull(summary?.protectionIdentifier)
-                assertFalse(DexPatcher.containsAsciiMarker(manifestBytes, "dspro"))
-                assertFalse(DexPatcher.containsAsciiMarker(manifestBytes, "DS 专业版"))
+                assertEquals(AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE, summary?.protectionIdentifier)
 
                 val outCoreDex = zip.getInputStream(zip.getEntry("classes.dex")).readBytes()
                 val outGuardDex = zip.getInputStream(zip.getEntry("classes2.dex")).readBytes()
@@ -1138,10 +1127,8 @@ class ExampleUnitTest {
                 assertTrue(DexPatcher.isValidDex(outGuardDex))
                 assertTrue(DexPatcher.isStringAndTypeOrderValid(outCoreDex))
                 assertTrue(DexPatcher.isStringAndTypeOrderValid(outGuardDex))
-                assertFalse("Stealth core DEX must strip com/dspro/", DexPatcher.containsAsciiMarker(outCoreDex, "com/dspro/"))
-                assertFalse("Stealth guard DEX must strip com/dspro/", DexPatcher.containsAsciiMarker(outGuardDex, "com/dspro/"))
-                assertFalse("Stealth core DEX must strip DsPro", DexPatcher.containsAsciiMarker(outCoreDex, "DsPro"))
-                assertFalse("Stealth guard DEX must strip DsPro", DexPatcher.containsAsciiMarker(outGuardDex, "DsPro"))
+                assertTrue(DexPatcher.containsAsciiMarker(outCoreDex, "com/dspro/core/"))
+                assertTrue(DexPatcher.containsAsciiMarker(outGuardDex, "com/dspro/guard/"))
                 assertFalse("Protected core DEX must be polymorphic/hardened vs template", outCoreDex.contentEquals(coreBytes))
                 assertFalse("Protected guard DEX must be polymorphic/hardened vs template", outGuardDex.contentEquals(guardBytes))
                 assertEquals(-1, ApkProtectionProcessor.findPolymorphicSlotOffset(outCoreDex, ApkProtectionProcessor.CORE_A_SENTINEL))
@@ -1188,13 +1175,14 @@ class ExampleUnitTest {
                 )
                 assertTrue(secondStats.coreProtectionInjected)
                 assertTrue(secondStats.guardProviderInjected)
-                assertFalse(secondStats.protectionIdentifierEmbedded)
+                assertTrue(secondStats.protectionIdentifierEmbedded)
                 assertTrue(ApkProtectionProcessor.verifyOutputApk(secondOut).first)
                 ZipFile(secondOut).use { secondZip ->
                     val secondManifest = secondZip.getInputStream(secondZip.getEntry("AndroidManifest.xml")).readBytes()
-                    assertNull(AxmlManifestPatcher.inspectSecuritySummary(secondManifest)?.protectionIdentifier)
-                    assertFalse(DexPatcher.containsAsciiMarker(secondManifest, "dspro"))
-                    assertFalse(DexPatcher.containsAsciiMarker(secondManifest, "DS 专业版"))
+                    assertEquals(
+                        AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE,
+                        AxmlManifestPatcher.inspectSecuritySummary(secondManifest)?.protectionIdentifier,
+                    )
                 }
             }
 
@@ -1364,15 +1352,13 @@ class ExampleUnitTest {
                 ),
             )
 
-            assertFalse(stats.protectionIdentifierEmbedded)
+            assertTrue(stats.protectionIdentifierEmbedded)
             ZipFile(outApk).use { zip ->
                 val assetEntries = zip.entries().asSequence().filter { it.name.startsWith("assets/") }.toList()
                 assertTrue(assetEntries.isEmpty())
                 val manifestBytes = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()
                 val summary = AxmlManifestPatcher.inspectSecuritySummary(manifestBytes)
-                assertNull(summary?.protectionIdentifier)
-                assertFalse(DexPatcher.containsAsciiMarker(manifestBytes, "dspro"))
-                assertFalse(DexPatcher.containsAsciiMarker(manifestBytes, "DS 专业版"))
+                assertEquals(AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE, summary?.protectionIdentifier)
             }
         } finally {
             tempDir.deleteRecursively()
@@ -1721,14 +1707,14 @@ class ExampleUnitTest {
                 assertArrayEquals(tfliteBlob, zip.getInputStream(zip.getEntry("assets/model.tflite")).readBytes())
                 assertTrue(zip.getEntry("assets/dspro_res.bin") != null)
 
-                // Manifest keeps original allowBackup intact and embeds stealth Guard provider
+                // Manifest keeps original allowBackup intact and embeds DS PRO Guard provider + brand identifier
                 val outManifest = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()
                 val summary = AxmlManifestPatcher.inspectSecuritySummary(outManifest)
                 assertTrue(summary?.allowsBackup == true)
                 val providers = AxmlManifestPatcher.inspectProviderNamesForTest(outManifest)
                 assertEquals(1, providers.size)
-                assertFalse(providers[0].contains("dspro", ignoreCase = true))
-                assertNull(summary?.protectionIdentifier)
+                assertEquals(AxmlManifestPatcher.GUARD_PROVIDER_CLASS, providers[0])
+                assertEquals(AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE, summary?.protectionIdentifier)
 
                 // Decrypt the dspro_res.bin vault APK using V7 polymorphic helper and verify STORED methods + contents
                 val plainVaultApk = decryptResourceVaultBytes(zip, "com.assist.target")
@@ -3125,9 +3111,11 @@ class ExampleUnitTest {
                 val outManifest = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()
                 val providers = AxmlManifestPatcher.inspectProviderNamesForTest(outManifest)
                 assertTrue(providers.isNotEmpty())
-                val stealthGuard = providers.first()
-                assertFalse(stealthGuard == "androidx.startup.InitializationProvider")
-                assertTrue(providers.none { it.contains("dspro", ignoreCase = true) })
+                assertEquals(AxmlManifestPatcher.GUARD_PROVIDER_CLASS, providers.first())
+                assertEquals(
+                    AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE,
+                    AxmlManifestPatcher.inspectSecuritySummary(outManifest)?.protectionIdentifier,
+                )
 
                 val guardLines = decryptGuardPolicy(zip, "com.dspro.protection", null, realGuardDex)
                 assertEquals("NONE", guardLines[1])
@@ -3138,19 +3126,20 @@ class ExampleUnitTest {
                     .filter { (_, dex) -> DexPatcher.findStatic32ByteArrayByMethodName(dex, "_g0a").isEmpty() }
                     .toList()
                 assertTrue(appDexes.isNotEmpty())
-                val stealthDesc = "L${stealthGuard.replace('.', '/')};"
+                val guardDesc = "L${AxmlManifestPatcher.GUARD_PROVIDER_CLASS.replace('.', '/')};"
                 appDexes.forEach { (name, dex) ->
                     assertTrue("$name invalid", DexPatcher.isValidDex(dex))
                     assertTrue("$name bad string/type order", DexPatcher.isStringAndTypeOrderValid(dex))
                 }
+                val candidates = AxmlManifestPatcher.extractEntryClassCandidates(outManifest)
                 val boundAppDex = appDexes.firstOrNull { (_, dex) ->
-                    DexPatcher.containsAsciiMarker(dex, stealthDesc)
+                    candidates.any { cand -> DexPatcher.containsAsciiMarker(dex, cand) } &&
+                        DexPatcher.containsAsciiMarker(dex, guardDesc)
                 }?.second
-                assertNotNull("Expected at least one app DEX bound to $stealthDesc", boundAppDex)
+                assertNotNull("Expected entry-class app DEX bound to $guardDesc", boundAppDex)
 
                 // Idempotent second call leaves DEX structure valid and unchanged
-                val candidates = AxmlManifestPatcher.extractEntryClassCandidates(outManifest)
-                val (secondPass, ok2) = DexPatcher.bindEntryToGuard(boundAppDex!!, candidates, stealthDesc, "_b")
+                val (secondPass, ok2) = DexPatcher.bindEntryToGuard(boundAppDex!!, candidates, guardDesc, "_b")
                 assertTrue(ok2)
                 assertArrayEquals(boundAppDex, secondPass)
             }
@@ -3194,7 +3183,7 @@ class ExampleUnitTest {
                 zip.closeEntry()
             }
 
-            // Protection modifying DEX must strip stale baseline.prof/profm, keep assets/custom.prof, and strip legacy identifier
+            // Protection modifying DEX must strip stale baseline.prof/profm, keep assets/custom.prof, and keep DS PRO identifier
             val outApk = File(tempDir, "dexopt_stripped.apk")
             ApkProtectionProcessor.transformApkArchive(
                 inputFile = inputApk,
@@ -3208,8 +3197,10 @@ class ExampleUnitTest {
                 assertNull(zip.getEntry("assets/dexopt/baseline.profm"))
                 assertNotNull(zip.getEntry("assets/custom.prof"))
                 val outManifest = zip.getInputStream(zip.getEntry("AndroidManifest.xml")).readBytes()
-                assertNull(AxmlManifestPatcher.inspectSecuritySummary(outManifest)?.protectionIdentifier)
-                assertFalse(DexPatcher.containsAsciiMarker(outManifest, "DS 专业版"))
+                assertEquals(
+                    AxmlManifestPatcher.PROTECTION_IDENTIFIER_VALUE,
+                    AxmlManifestPatcher.inspectSecuritySummary(outManifest)?.protectionIdentifier,
+                )
             }
 
             // Protection with NO DEX modification (disableDebuggable only) must preserve assets/dexopt/baseline.prof

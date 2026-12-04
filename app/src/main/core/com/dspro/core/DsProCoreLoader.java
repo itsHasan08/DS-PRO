@@ -678,7 +678,7 @@ final class DsProCoreLoader {
                     cycle++;
                 }
             }
-        }, /*O*/"core-mon"/*O*/);
+        }, /*O*/"ds-core-mon"/*O*/);
         t.setPriority(Thread.MIN_PRIORITY);
         t.setDaemon(true);
         t.start();

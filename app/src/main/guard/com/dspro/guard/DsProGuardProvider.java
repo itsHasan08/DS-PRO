@@ -106,7 +106,7 @@ import javax.net.ssl.X509TrustManager;
  */
 public final class DsProGuardProvider extends ContentProvider {
 
-    private static final String TAG = /*O*/"AppGuard"/*O*/;
+    private static final String TAG = /*O*/"DsProGuard"/*O*/;
 
     private static final int FLAG_DETECT_ROOT = 1;
     private static final int FLAG_DETECT_DEBUGGER = 1 << 4;
@@ -848,7 +848,7 @@ public final class DsProGuardProvider extends ContentProvider {
                             if (runAttestation || (cycle % 16 == 0)) {
                                 String certFailure = checkDeviceCertificateFailure(appContext, runAttestation);
                                 if (certFailure != null) {
-                                    warnAndScheduleCrash(appContext, /*O*/"Device Certificate Warning"/*O*/, certFailure);
+                                    warnAndScheduleCrash(appContext, /*O*/"DS PRO Device Certificate Warning"/*O*/, certFailure);
                                     return;
                                 }
                             }
@@ -878,14 +878,14 @@ public final class DsProGuardProvider extends ContentProvider {
                             }
                         }
                     } catch (SecurityException se) {
-                        triggerMainCrash(mainHandler, se.getMessage() != null ? se.getMessage() : /*O*/"Security violation"/*O*/);
+                        triggerMainCrash(mainHandler, se.getMessage() != null ? se.getMessage() : /*O*/"DS PRO Security violation"/*O*/);
                         return;
                     } catch (Throwable ignored) {
                     }
                     cycle++;
                 }
             }
-        }, /*O*/"guard-mon"/*O*/);
+        }, /*O*/"ds-guard-mon"/*O*/);
         t.setPriority(Thread.MIN_PRIORITY);
         t.setDaemon(true);
         t.start();
@@ -926,12 +926,12 @@ public final class DsProGuardProvider extends ContentProvider {
         final String title,
         final String reason
     ) {
-        final String fullMsg = reason.startsWith(/*O*/"Security check:"/*O*/)
+        final String fullMsg = reason.startsWith(/*O*/"DS PRO Security:"/*O*/)
             ? reason
-            : /*O*/"Security check: "/*O*/ + reason;
+            : /*O*/"DS PRO Security: "/*O*/ + reason;
         final String dialogTitle = (title != null && !title.isEmpty())
             ? title
-            : /*O*/"Security Warning"/*O*/;
+            : /*O*/"DS PRO Security Warning"/*O*/;
         pendingWarningTitle = dialogTitle;
         pendingWarningMessage = fullMsg;
         if (warningCrashScheduled) {
@@ -984,7 +984,7 @@ public final class DsProGuardProvider extends ContentProvider {
         shownWarningDialogActivityRef = new WeakReference<>(activity);
         try {
             new AlertDialog.Builder(activity)
-                .setTitle(title != null && !title.isEmpty() ? title : /*O*/"Security Warning"/*O*/)
+                .setTitle(title != null && !title.isEmpty() ? title : /*O*/"DS PRO Security Warning"/*O*/)
                 .setMessage(message)
                 .setCancelable(false)
                 .show();
@@ -993,9 +993,9 @@ public final class DsProGuardProvider extends ContentProvider {
     }
 
     private static void triggerMainCrash(Handler mainHandler, final String reason) {
-        final String fullMsg = reason.startsWith(/*O*/"Security check:"/*O*/)
+        final String fullMsg = reason.startsWith(/*O*/"DS PRO Security:"/*O*/)
             ? reason
-            : /*O*/"Security check: "/*O*/ + reason;
+            : /*O*/"DS PRO Security: "/*O*/ + reason;
         Log.e(TAG, fullMsg);
         mainHandler.postAtFrontOfQueue(new Runnable() {
             @Override
@@ -3084,7 +3084,7 @@ public final class DsProGuardProvider extends ContentProvider {
     }
 
     private static void hardKillOnThreat(String reason) {
-        final String message = /*O*/"Security check: "/*O*/ + reason;
+        final String message = /*O*/"DS PRO Security: "/*O*/ + reason;
         Log.e(TAG, message);
         try {
             Process.killProcess(Process.myPid());
@@ -3098,7 +3098,7 @@ public final class DsProGuardProvider extends ContentProvider {
     }
 
     private static void crashWithReason(String reason) {
-        final String message = /*O*/"Security check: "/*O*/ + reason;
+        final String message = /*O*/"DS PRO Security: "/*O*/ + reason;
         Log.e(TAG, message);
         throw new SecurityException(message);
     }
