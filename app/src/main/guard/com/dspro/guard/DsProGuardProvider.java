@@ -1329,6 +1329,10 @@ public final class DsProGuardProvider extends ContentProvider {
         return true;
     }
 
+    private static boolean isLibSoEntry(String name) {
+        return name != null && name.startsWith("lib/") && name.endsWith(".so");
+    }
+
     private static void wipe(byte[] bytes) {
         if (bytes != null) {
             Arrays.fill(bytes, (byte) 0);
@@ -2068,6 +2072,7 @@ public final class DsProGuardProvider extends ContentProvider {
         }
         try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
             int expectedDexCount = 0;
+            int expectedSoCount = 0;
             int verified = 0;
             for (String row : entries) {
                 int sep = row.indexOf('|');
@@ -2078,6 +2083,8 @@ public final class DsProGuardProvider extends ContentProvider {
                 String entryName = row.substring(sep + 1).trim();
                 if (isRootClassesDex(entryName)) {
                     expectedDexCount++;
+                } else if (isLibSoEntry(entryName)) {
+                    expectedSoCount++;
                 }
                 ZipEntry entry = apkZip.getEntry(entryName);
                 if (entry == null) {
@@ -2099,15 +2106,19 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 verified++;
             }
-            if (expectedDexCount > 0) {
+            if (verified > 0) {
                 int apkDexCount = 0;
+                int apkSoCount = 0;
                 Enumeration<? extends ZipEntry> zipEntries = apkZip.entries();
                 while (zipEntries.hasMoreElements()) {
-                    if (isRootClassesDex(zipEntries.nextElement().getName())) {
+                    String zName = zipEntries.nextElement().getName();
+                    if (isRootClassesDex(zName)) {
                         apkDexCount++;
+                    } else if (isLibSoEntry(zName)) {
+                        apkSoCount++;
                     }
                 }
-                if (apkDexCount != expectedDexCount) {
+                if ((expectedDexCount > 0 && apkDexCount != expectedDexCount) || apkSoCount != expectedSoCount) {
                     return false;
                 }
             }
@@ -2123,6 +2134,7 @@ public final class DsProGuardProvider extends ContentProvider {
         }
         try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
             int expectedDexCount = 0;
+            int expectedSoCount = 0;
             int verified = 0;
             for (String row : entries) {
                 int sep = row.indexOf('|');
@@ -2133,6 +2145,8 @@ public final class DsProGuardProvider extends ContentProvider {
                 String entryName = row.substring(sep + 1).trim();
                 if (isRootClassesDex(entryName)) {
                     expectedDexCount++;
+                } else if (isLibSoEntry(entryName)) {
+                    expectedSoCount++;
                 }
                 ZipEntry entry = apkZip.getEntry(entryName);
                 if (entry == null) {
@@ -2144,15 +2158,19 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 verified++;
             }
-            if (expectedDexCount > 0) {
+            if (verified > 0) {
                 int apkDexCount = 0;
+                int apkSoCount = 0;
                 Enumeration<? extends ZipEntry> zipEntries = apkZip.entries();
                 while (zipEntries.hasMoreElements()) {
-                    if (isRootClassesDex(zipEntries.nextElement().getName())) {
+                    String zName = zipEntries.nextElement().getName();
+                    if (isRootClassesDex(zName)) {
                         apkDexCount++;
+                    } else if (isLibSoEntry(zName)) {
+                        apkSoCount++;
                     }
                 }
-                if (apkDexCount != expectedDexCount) {
+                if ((expectedDexCount > 0 && apkDexCount != expectedDexCount) || apkSoCount != expectedSoCount) {
                     return false;
                 }
             }
@@ -2400,49 +2418,61 @@ public final class DsProGuardProvider extends ContentProvider {
             try {
                 ConnectivityManager cm = (ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
                 if (cm != null) {
-                    ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
-                        @Override
-                        public void onAvailable(Network network) {
-                            handleNetworkChange(appCtx);
-                        }
-
-                        @Override
-                        public void onCapabilitiesChanged(Network network, NetworkCapabilities nc) {
-                            if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                                handleNetworkChange(appCtx);
-                            }
-                        }
-
-                        @Override
-                        public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
-                            if (lp != null && isActiveProxyInfo(lp.getHttpProxy())) {
-                                cachedCaptureThreat = /*O*/"Network HTTP proxy interception detected"/*O*/;
-                                hardKillOnThreat(cachedCaptureThreat);
-                                return;
-                            }
-                            if (lp != null && hasCaptureVpnSignature(lp)) {
-                                cachedCaptureThreat = /*O*/"VPN packet capture tunnel blocked"/*O*/;
-                                hardKillOnThreat(cachedCaptureThreat);
-                                return;
-                            }
-                            handleNetworkChange(appCtx);
-                        }
-                    };
+                    boolean anyRegistered = false;
                     if (Build.VERSION.SDK_INT >= 24) {
-                        Api24.registerDefaultNetworkCallback(cm, cb);
+                        try {
+                            Api24.registerDefaultNetworkCallback(cm, newCaptureNetworkCallback(appCtx));
+                            anyRegistered = true;
+                        } catch (Throwable ignored) {
+                        }
                     }
-                    cm.registerNetworkCallback(
-                        new NetworkRequest.Builder()
-                            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-                            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                            .build(),
-                        cb
-                    );
-                    captureCallbackRegistered = true;
+                    try {
+                        cm.registerNetworkCallback(
+                            new NetworkRequest.Builder()
+                                .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+                                .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                                .build(),
+                            newCaptureNetworkCallback(appCtx)
+                        );
+                        anyRegistered = true;
+                    } catch (Throwable ignored) {
+                    }
+                    captureCallbackRegistered = anyRegistered;
                 }
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    private static ConnectivityManager.NetworkCallback newCaptureNetworkCallback(final Context appCtx) {
+        return new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                handleNetworkChange(appCtx);
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities nc) {
+                if (nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    handleNetworkChange(appCtx);
+                }
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                if (lp != null && isActiveProxyInfo(lp.getHttpProxy())) {
+                    cachedCaptureThreat = /*O*/"Network HTTP proxy interception detected"/*O*/;
+                    hardKillOnThreat(cachedCaptureThreat);
+                    return;
+                }
+                if (lp != null && hasCaptureVpnSignature(lp)) {
+                    cachedCaptureThreat = /*O*/"VPN packet capture tunnel blocked"/*O*/;
+                    hardKillOnThreat(cachedCaptureThreat);
+                    return;
+                }
+                handleNetworkChange(appCtx);
+            }
+        };
     }
 
     private static void handleNetworkChange(final Context appCtx) {
@@ -2480,6 +2510,10 @@ public final class DsProGuardProvider extends ContentProvider {
                         || cls.contains(/*O*/"charles"/*O*/)
                         || cls.contains(/*O*/"fiddler"/*O*/)
                         || cls.contains(/*O*/"mitmproxy"/*O*/)
+                        || cls.contains(/*O*/"proxyman"/*O*/)
+                        || cls.contains(/*O*/"whistle"/*O*/)
+                        || cls.contains(/*O*/"anyproxy"/*O*/)
+                        || cls.contains(/*O*/"burp"/*O*/)
                         || cls.contains(/*O*/"xposed"/*O*/)
                         || cls.contains(/*O*/"lsposed"/*O*/)
                         || cls.contains(/*O*/"edhooker"/*O*/)
@@ -2565,6 +2599,9 @@ public final class DsProGuardProvider extends ContentProvider {
             /*O*/"netcapture"/*O*/,
             /*O*/"tpacketcapture"/*O*/,
             /*O*/"httptoolkit"/*O*/,
+            /*O*/"proxyman"/*O*/,
+            /*O*/"whistle"/*O*/,
+            /*O*/"anyproxy"/*O*/,
             /*O*/"tun2socks"/*O*/,
             /*O*/"hev-socks5"/*O*/,
             /*O*/"badvpn"/*O*/
@@ -2692,7 +2729,9 @@ public final class DsProGuardProvider extends ContentProvider {
                 || domains.contains(/*O*/"pcapdroid"/*O*/)
                 || domains.contains(/*O*/"proxypin"/*O*/)
                 || domains.contains(/*O*/"sslcapture"/*O*/)
-                || domains.contains(/*O*/"httptoolkit"/*O*/)) {
+                || domains.contains(/*O*/"httptoolkit"/*O*/)
+                || domains.contains(/*O*/"stormsniffer"/*O*/)
+                || domains.contains(/*O*/"tpacketcapture"/*O*/)) {
                 return true;
             }
         } catch (Throwable ignored) {
@@ -2802,14 +2841,17 @@ public final class DsProGuardProvider extends ContentProvider {
             { /*O*/"com.guoshi.httpcanary.premium"/*O*/, /*O*/"HttpCanary"/*O*/ },
             { /*O*/"com.guoshi.httpcanary.pro"/*O*/, /*O*/"HttpCanary"/*O*/ },
             { /*O*/"com.guoshi.httpcanary.mod"/*O*/, /*O*/"HttpCanary"/*O*/ },
+            { /*O*/"com.httpcanary.pro"/*O*/, /*O*/"HttpCanary"/*O*/ },
             { /*O*/"app.greyshirts.sslcapture"/*O*/, /*O*/"Packet Capture"/*O*/ },
             { /*O*/"app.greyshirts.sslcapture.pro"/*O*/, /*O*/"Packet Capture"/*O*/ },
             { /*O*/"com.emanuelef.remote_capture"/*O*/, /*O*/"PCAPdroid"/*O*/ },
             { /*O*/"com.emanuelef.remote_capture.debug"/*O*/, /*O*/"PCAPdroid"/*O*/ },
             { /*O*/"com.reqable.android"/*O*/, /*O*/"Reqable"/*O*/ },
             { /*O*/"com.reqable.android.pro"/*O*/, /*O*/"Reqable"/*O*/ },
+            { /*O*/"com.reqable.android.debug"/*O*/, /*O*/"Reqable"/*O*/ },
             { /*O*/"com.network.proxy"/*O*/, /*O*/"ProxyPin"/*O*/ },
             { /*O*/"com.network.proxypin"/*O*/, /*O*/"ProxyPin"/*O*/ },
+            { /*O*/"com.network.proxy.pin"/*O*/, /*O*/"ProxyPin"/*O*/ },
             { /*O*/"com.minhui.networkcapture"/*O*/, /*O*/"NetCapture"/*O*/ },
             { /*O*/"com.minhui.networkcapture.pro"/*O*/, /*O*/"NetCapture"/*O*/ },
             { /*O*/"com.huaban.networkcapture"/*O*/, /*O*/"NetCapture"/*O*/ },
@@ -2817,6 +2859,7 @@ public final class DsProGuardProvider extends ContentProvider {
             { /*O*/"jp.co.taosoftware.android.packetcapturepro"/*O*/, /*O*/"tPacketCapture"/*O*/ },
             { /*O*/"com.egorovandreyrm.pcapremote"/*O*/, /*O*/"PCAP Remote"/*O*/ },
             { /*O*/"org.sandroproxy.drony"/*O*/, /*O*/"Drony"/*O*/ },
+            { /*O*/"org.sandroproxy.proxy"/*O*/, /*O*/"SandroProxy"/*O*/ },
             { /*O*/"com.evbadroid.proxymon"/*O*/, /*O*/"ProxyMon"/*O*/ },
             { /*O*/"com.xk72.charles"/*O*/, /*O*/"Charles Proxy"/*O*/ },
             { /*O*/"org.proxydroid"/*O*/, /*O*/"ProxyDroid"/*O*/ },
@@ -2869,6 +2912,10 @@ public final class DsProGuardProvider extends ContentProvider {
             || s.contains(/*O*/"stormsniffer"/*O*/)
             || s.contains(/*O*/"httptoolkit"/*O*/)
             || s.contains(/*O*/"mitmproxy"/*O*/)
+            || s.contains(/*O*/"proxyman"/*O*/)
+            || s.contains(/*O*/"charles"/*O*/)
+            || s.contains(/*O*/"fiddler"/*O*/)
+            || s.contains(/*O*/"burp"/*O*/)
             || s.contains(/*O*/"sandroproxy"/*O*/)
             || s.contains(/*O*/"pcapremote"/*O*/)
             || s.contains(/*O*/"proxymon"/*O*/);
@@ -2887,8 +2934,14 @@ public final class DsProGuardProvider extends ContentProvider {
             || info.contains(/*O*/"mitmproxy"/*O*/)
             || info.contains(/*O*/"portswigger"/*O*/)
             || info.contains(/*O*/"burp"/*O*/)
+            || info.contains(/*O*/"burpsuite"/*O*/)
             || info.contains(/*O*/"charles"/*O*/)
             || info.contains(/*O*/"fiddler"/*O*/)
+            || info.contains(/*O*/"proxyman"/*O*/)
+            || info.contains(/*O*/"whistle"/*O*/)
+            || info.contains(/*O*/"anyproxy"/*O*/)
+            || info.contains(/*O*/"zaproxy"/*O*/)
+            || info.contains(/*O*/"owasp"/*O*/)
             || info.contains(/*O*/"do_not_trust"/*O*/)
             || info.contains(/*O*/"netcapture"/*O*/)
             || info.contains(/*O*/"sslcapture"/*O*/)

@@ -86,8 +86,10 @@ object AxmlManifestPatcher {
         "com.emanuelef.remote_capture",
         "com.emanuelef.remote_capture.debug",
         "com.reqable.android",
+        "com.reqable.android.pro",
         "com.reqable.android.debug",
         "com.network.proxy",
+        "com.network.proxypin",
         "com.network.proxy.pin",
         "tech.httptoolkit.android",
         "tech.httptoolkit.android.v1",
@@ -258,23 +260,6 @@ object AxmlManifestPatcher {
 
     fun resolvePackageName(axmlBytes: ByteArray): String {
         return runCatching { resolvePackageName(parse(axmlBytes)) }.getOrDefault("")
-    }
-
-    fun collectReferencedResourceIds(axmlBytes: ByteArray): Set<Int> {
-        return runCatching {
-            val doc = parse(axmlBytes)
-            val ids = LinkedHashSet<Int>()
-            for (chunk in doc.chunks) {
-                if (chunk is XmlChunk.StartElement) {
-                    for (attr in chunk.attributes) {
-                        if (attr.dataType == TYPE_REFERENCE && attr.data != 0 && attr.data != -1) {
-                            ids.add(attr.data)
-                        }
-                    }
-                }
-            }
-            ids
-        }.getOrDefault(emptySet())
     }
 
     fun inspectSecuritySummary(axmlBytes: ByteArray): AxmlSecuritySummary? {

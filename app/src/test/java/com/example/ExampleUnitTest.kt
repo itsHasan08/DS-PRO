@@ -2,7 +2,6 @@ package com.example
 
 import com.example.domain.engine.ApkFileStorageService
 import com.example.domain.engine.ApkProtectionProcessor
-import com.example.domain.engine.ArscSecretShield
 import com.example.domain.engine.AxmlManifestPatcher
 import com.example.domain.engine.AxmlPatchOptions
 import com.example.domain.engine.DexPatcher
@@ -2193,23 +2192,16 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `firebase arsc secrets properties and raw configs are sealed from static or AI inspection while app_name stays intact`() {
-        val tempDir = Files.createTempDirectory("dspro_firebase_shield_test").toFile()
+    fun `modified guard preserves arsc properties and xml raw entries untouched while enforcing apk integrity and sealing assets on request`() {
+        val tempDir = Files.createTempDirectory("dspro_guard_preserve_test").toFile()
         try {
             val entries = listOf(
                 "app_name" to "My Demo App",
                 "ic_path" to "res/drawable/ic_launcher.xml",
                 "firebase_database_url" to "https://my-secret-prod-default-rtdb.firebaseio.com",
                 "google_api_key" to "AIzaSySecretFirebaseKey1234567890",
-                "google_app_id" to "1:998877665544:android:deadbeef123456",
-                "project_id" to "my-secret-prod-123",
-                "google_storage_bucket" to "my-secret-prod-123.firebasestorage.app",
-                "gcm_defaultSenderId" to "998877665544",
-                "default_web_client_id" to "998877665544-abc.apps.googleusercontent.com",
-                "backend_endpoint" to "https://api.internal.secret/v2",
             )
             val rawArsc = buildSyntheticArscWithStrings("com.demo.firebase", entries)
-            assertTrue(ArscSecretShield.isValidArsc(rawArsc))
 
             val inputApk = File(tempDir, "firebase_input.apk")
             val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.demo.firebase", debuggable = true, allowBackup = true)
@@ -2221,6 +2213,8 @@ class ExampleUnitTest {
             val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
             val googleServicesJson = """{"project_info":{"firebase_url":"https://raw-gs.firebaseio.com"}}""".toByteArray(Charsets.UTF_8)
             val rawCfgJson = """{"api_key":"AIzaSyRawConfigKey1234567890"}""".toByteArray(Charsets.UTF_8)
+            val assetSecret = """{"token":"abc"}""".toByteArray(Charsets.UTF_8)
+            val fakeSo = byteArrayOf(0x7f, 'E'.code.toByte(), 'L'.code.toByte(), 'F'.code.toByte(), 2, 1, 1, 0)
 
             ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
                 zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
@@ -2240,6 +2234,15 @@ class ExampleUnitTest {
                 zip.write(rawArsc)
                 zip.closeEntry()
 
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdemo.so").apply {
+                    method = ZipEntry.STORED
+                    size = fakeSo.size.toLong()
+                    compressedSize = fakeSo.size.toLong()
+                    crc = CRC32().apply { update(fakeSo) }.value
+                })
+                zip.write(fakeSo)
+                zip.closeEntry()
+
                 zip.putNextEntry(ZipEntry("firebase-auth.properties"))
                 zip.write("version=22.3.1\n".toByteArray())
                 zip.closeEntry()
@@ -2255,10 +2258,14 @@ class ExampleUnitTest {
                 zip.putNextEntry(ZipEntry("res/raw/firebase_config.json"))
                 zip.write(rawCfgJson)
                 zip.closeEntry()
+
+                zip.putNextEntry(ZipEntry("assets/app_config.json"))
+                zip.write(assetSecret)
+                zip.closeEntry()
             }
 
             val outApk = File(tempDir, "firebase_protected.apk")
-            val stats = ApkProtectionProcessor.transformApkArchive(
+            ApkProtectionProcessor.transformApkArchive(
                 inputFile = inputApk,
                 outputFile = outApk,
                 analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.demo.firebase"),
@@ -2275,45 +2282,29 @@ class ExampleUnitTest {
                 coreDexBytes = coreDex,
             )
 
-            assertEquals(8, stats.redactedArscStringsCount)
             assertTrue(ApkProtectionProcessor.verifyOutputApk(outApk).first)
             val offsets = readLocalEntryDataOffsets(outApk)
             assertEquals(0L, offsets.getValue("resources.arsc") % 4L)
 
             ZipFile(outApk).use { outZip ->
-                assertTrue(outZip.getEntry("firebase-auth.properties") == null)
-                assertTrue(outZip.getEntry("DebugProbesKt.bin") == null)
-                assertTrue(outZip.getEntry("google-services.json") == null)
-                assertTrue(outZip.getEntry("res/raw/firebase_config.json") == null)
+                assertNotNull(outZip.getEntry("firebase-auth.properties"))
+                assertNotNull(outZip.getEntry("DebugProbesKt.bin"))
+                assertNotNull(outZip.getEntry("google-services.json"))
+                assertNotNull(outZip.getEntry("res/raw/firebase_config.json"))
+                assertNull(outZip.getEntry("assets/app_config.json"))
 
                 val outArsc = outZip.getInputStream(outZip.getEntry("resources.arsc")).readBytes()
-                assertTrue(ArscSecretShield.isValidArsc(outArsc))
-                // UI / app identity and asset paths remain intact
-                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "My Demo App"))
-                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "res/drawable/ic_launcher.xml"))
-                // Zero Firebase secrets or URLs remain anywhere in plaintext resources.arsc
-                val leakedMarkers = listOf(
-                    "firebaseio.com",
-                    "AIzaSySecretFirebaseKey1234567890",
-                    "1:998877665544:android:deadbeef123456",
-                    "my-secret-prod-123",
-                    "firebasestorage.app",
-                    "998877665544",
-                    "apps.googleusercontent.com",
-                    "api.internal.secret",
-                )
-                for (marker in leakedMarkers) {
-                    assertFalse("Leaked $marker in redacted resources.arsc", DexPatcher.containsAsciiMarker(outArsc, marker))
-                }
+                assertArrayEquals(rawArsc, outArsc)
 
-                // Encrypted vault preserves byte-exact original resources.arsc + config files
-                val vaultAssets = decryptResourceVault(outZip, "com.demo.firebase")
-                assertArrayEquals(rawArsc, vaultAssets["resources.arsc"])
-                assertArrayEquals(googleServicesJson, vaultAssets["google-services.json"])
-                assertArrayEquals(rawCfgJson, vaultAssets["res/raw/firebase_config.json"])
+                val guardLines = decryptGuardPolicy(outZip, "com.demo.firebase", coreDex, guardDex)
+                assertTrue(guardLines.any { it.endsWith("|AndroidManifest.xml") })
+                assertTrue(guardLines.any { it.endsWith("|resources.arsc") })
+                assertTrue(guardLines.any { it.endsWith("|lib/arm64-v8a/libdemo.so") })
 
-                // Core container also encrypted multiline JSON inside DEX losslessly
-                val (_, decryptedDexes) = decryptCorePayloads(outZip, "com.demo.firebase")
+                val vaultAssets = decryptResourceVault(outZip, "com.demo.firebase", coreDex, guardDex)
+                assertArrayEquals(assetSecret, vaultAssets["assets/app_config.json"])
+
+                val (_, decryptedDexes) = decryptCorePayloads(outZip, "com.demo.firebase", coreDex, guardDex)
                 assertEquals(1, decryptedDexes.size)
                 assertArrayEquals(appDex, decryptedDexes[0])
             }
@@ -2359,97 +2350,24 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `real app-debug apk protected output strips all version and build telemetry metadata`() {
-        val candidateApks = listOf(
-            File("build/outputs/apk/debug/app-debug.apk"),
-            File("app/build/outputs/apk/debug/app-debug.apk"),
-        )
-        val realApk = candidateApks.firstOrNull { it.exists() } ?: return
-        val candidateGuardDex = listOf(
-            File("build/generated/dspro_guard_assets/debug/ds_pro_guard.dex"),
-            File("app/build/generated/dspro_guard_assets/debug/ds_pro_guard.dex"),
-        )
-        val realGuardDex = candidateGuardDex.firstOrNull { it.exists() } ?: return
-        val candidateCoreDex = listOf(
-            File("build/generated/dspro_guard_assets/debug/ds_pro_core.dex"),
-            File("app/build/generated/dspro_guard_assets/debug/ds_pro_core.dex"),
-        )
-        val realCoreDex = candidateCoreDex.firstOrNull { it.exists() } ?: return
-
-        val tempDir = Files.createTempDirectory("dspro_real_audit_test").toFile()
-        try {
-            val outApk = File(tempDir, "audited.apk")
-            ApkProtectionProcessor.transformApkArchive(
-                inputFile = realApk,
-                outputFile = outApk,
-                analysis = sampleApk(realApk.absolutePath).copy(packageName = "com.dspro.protection"),
-                config = ProtectionConfig(
-                    detectRoot = true,
-                    antiTampering = true,
-                    antiDump = true,
-                    dexIntegrityProtection = true,
-                    dsProDexEncryption = true,
-                    stringEncryption = true,
-                    controlFlowObfuscation = true,
-                    resourceEncryption = true,
-                    disableDebuggable = true,
-                    stripDexDebug = true,
-                ),
-                guardDexBytes = realGuardDex.readBytes(),
-                coreDexBytes = realCoreDex.readBytes(),
-            )
-
-            ZipFile(outApk).use { zip ->
-                val names = zip.entries().asSequence().map { it.name }.toList()
-                assertTrue(
-                    "Unexpected .version leak: ${names.filter { it.endsWith(".version") }}",
-                    names.none { it.startsWith("META-INF/") && it.endsWith(".version") },
-                )
-                assertFalse(names.contains("DebugProbesKt.bin"))
-                assertFalse(names.contains("kotlin-tooling-metadata.json"))
-                assertFalse(names.contains("META-INF/version-control-info.textproto"))
-                assertTrue(names.none { it.startsWith("META-INF/proguard/") || it.startsWith("META-INF/maven/") })
-
-                val outArsc = zip.getInputStream(zip.getEntry("resources.arsc")).readBytes()
-                assertTrue(ArscSecretShield.isValidArsc(outArsc))
-                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "DS PRO"))
-            }
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun `guard-only protection seals firebase arsc version files res_xml stored flutter env and large js bundles`() {
-        val tempDir = Files.createTempDirectory("dspro_full_leak_audit").toFile()
+    fun `guard-only modified guard leaves arsc xml version properties and assets intact without emitting dspro_res bin`() {
+        val tempDir = Files.createTempDirectory("dspro_guard_only_clean_test").toFile()
         try {
             val entries = listOf(
                 "app_name" to "Demo Firebase App",
                 "firebase_database_url" to "https://prod-chat-rtdb.firebaseio.com",
                 "google_api_key" to "AIzaSyGuardOnlyKey1234567890",
-                "google_app_id" to "1:554433221100:android:cafe12345678",
-                "project_id" to "prod-chat-99",
-                "google_storage_bucket" to "gs://prod-chat-99.appspot.com",
-                "admob_banner_id" to "ca-app-pub-3940256099942544/6300978111",
-                "telegram_bot" to "123456789:AAHd1234567890abcdefghijklmnopqr",
-                "hosting_host" to "https://prod-chat-99.web.app",
-                "raw_server_ip" to "45.77.12.90:8443/api",
             )
             val rawArsc = buildSyntheticArscWithStrings("com.chat.firebase", entries)
-            val inputApk = File(tempDir, "leak_target.apk")
+            val inputApk = File(tempDir, "clean_target.apk")
             val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.chat.firebase", debuggable = true, allowBackup = true)
             val appDex = buildSyntheticDexWithStrings("Lcom/chat/firebase/Main;", "https://api.chat.example/auth")
             val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
 
             val remoteCfgXml = "<defaults><entry><key>endpoint</key><value>https://rc.chat.example</value></entry></defaults>".toByteArray()
-            val netSecXml = "<network-security-config><base-config/></network-security-config>".toByteArray()
-            val largeJsBundle = buildString {
-                append("var x = 1;\n".repeat(60000)) // ~600 KB (> 512 KB previous limit)
-                append("const firebaseConfig = { databaseURL: \"https://bundle-secret.firebaseio.com\", apiKey: \"AIzaSyBundleKey9999999999999\" };")
-            }.toByteArray(Charsets.UTF_8)
-            assertTrue(largeJsBundle.size > 512 * 1024)
             val flutterEnv = "API_URL=https://flutter-secret.supabase.co\nAPI_KEY=secret123".toByteArray()
-            val flutterKernel = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+            val versionBytes = "21.0.0\n".toByteArray()
+            val propsBytes = "version=18.3.0\n".toByteArray()
 
             ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
                 zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
@@ -2470,46 +2388,24 @@ class ExampleUnitTest {
                 zip.closeEntry()
 
                 zip.putNextEntry(ZipEntry("META-INF/com.google.android.gms_play-services-auth.version"))
-                zip.write("21.0.0\n".toByteArray())
-                zip.closeEntry()
-
-                zip.putNextEntry(ZipEntry("META-INF/version-control-info.textproto"))
-                zip.write("repository: https://github.com/private/repo\n".toByteArray())
+                zip.write(versionBytes)
                 zip.closeEntry()
 
                 zip.putNextEntry(ZipEntry("play-services-base.properties"))
-                zip.write("version=18.3.0\n".toByteArray())
+                zip.write(propsBytes)
                 zip.closeEntry()
 
                 zip.putNextEntry(ZipEntry("res/xml/remote_config_defaults.xml"))
                 zip.write(remoteCfgXml)
                 zip.closeEntry()
 
-                zip.putNextEntry(ZipEntry("res/xml/network_security_config.xml"))
-                zip.write(netSecXml)
-                zip.closeEntry()
-
-                zip.putNextEntry(ZipEntry("assets/index.android.bundle").apply {
-                    method = ZipEntry.STORED
-                    size = largeJsBundle.size.toLong()
-                    compressedSize = largeJsBundle.size.toLong()
-                    crc = CRC32().apply { update(largeJsBundle) }.value
-                })
-                zip.write(largeJsBundle)
-                zip.closeEntry()
-
                 zip.putNextEntry(ZipEntry("assets/flutter_assets/.env"))
                 zip.write(flutterEnv)
                 zip.closeEntry()
-
-                zip.putNextEntry(ZipEntry("assets/flutter_assets/kernel_blob.bin"))
-                zip.write(flutterKernel)
-                zip.closeEntry()
             }
 
-            val outApk = File(tempDir, "guard_only_sealed.apk")
-            // Even when ONLY Runtime Guard (Modified Guard) is active without resourceEncryption or dsProDexEncryption:
-            val stats = ApkProtectionProcessor.transformApkArchive(
+            val outApk = File(tempDir, "guard_only_clean.apk")
+            ApkProtectionProcessor.transformApkArchive(
                 inputFile = inputApk,
                 outputFile = outApk,
                 analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.chat.firebase"),
@@ -2517,41 +2413,22 @@ class ExampleUnitTest {
                 guardDexBytes = guardDex,
             )
 
-            assertEquals(9, stats.redactedArscStringsCount)
             assertTrue(ApkProtectionProcessor.verifyOutputApk(outApk).first)
+            val offsets = readLocalEntryDataOffsets(outApk)
+            assertEquals(0L, offsets.getValue("resources.arsc") % 4L)
 
             ZipFile(outApk).use { outZip ->
-                assertTrue(outZip.getEntry("META-INF/com.google.android.gms_play-services-auth.version") == null)
-                assertTrue(outZip.getEntry("META-INF/version-control-info.textproto") == null)
-                assertTrue(outZip.getEntry("play-services-base.properties") == null)
-                assertTrue(outZip.getEntry("res/xml/remote_config_defaults.xml") == null)
-                assertTrue(outZip.getEntry("assets/index.android.bundle") == null)
-                assertTrue(outZip.getEntry("assets/flutter_assets/.env") == null)
+                assertArrayEquals(versionBytes, outZip.getInputStream(outZip.getEntry("META-INF/com.google.android.gms_play-services-auth.version")).readBytes())
+                assertArrayEquals(propsBytes, outZip.getInputStream(outZip.getEntry("play-services-base.properties")).readBytes())
+                assertArrayEquals(remoteCfgXml, outZip.getInputStream(outZip.getEntry("res/xml/remote_config_defaults.xml")).readBytes())
+                assertArrayEquals(flutterEnv, outZip.getInputStream(outZip.getEntry("assets/flutter_assets/.env")).readBytes())
+                assertArrayEquals(rawArsc, outZip.getInputStream(outZip.getEntry("resources.arsc")).readBytes())
+                assertNull(outZip.getEntry(ApkProtectionProcessor.resourceVaultAssetPath("com.chat.firebase")))
 
-                // Manifest-critical XML and Flutter engine binary remain accessible
-                assertArrayEquals(netSecXml, outZip.getInputStream(outZip.getEntry("res/xml/network_security_config.xml")).readBytes())
-                assertArrayEquals(flutterKernel, outZip.getInputStream(outZip.getEntry("assets/flutter_assets/kernel_blob.bin")).readBytes())
-
-                val outArsc = outZip.getInputStream(outZip.getEntry("resources.arsc")).readBytes()
-                assertTrue(DexPatcher.containsAsciiMarker(outArsc, "Demo Firebase App"))
-                listOf(
-                    "prod-chat-rtdb.firebaseio.com",
-                    "AIzaSyGuardOnlyKey1234567890",
-                    "1:554433221100:android:cafe12345678",
-                    "prod-chat-99",
-                    "ca-app-pub-3940256099942544",
-                    "AAHd1234567890",
-                    "prod-chat-99.web.app",
-                    "45.77.12.90:8443",
-                ).forEach { secret ->
-                    assertFalse("Leaked $secret in resources.arsc", DexPatcher.containsAsciiMarker(outArsc, secret))
-                }
-
-                val vault = decryptResourceVault(outZip, "com.chat.firebase")
-                assertArrayEquals(rawArsc, vault["resources.arsc"])
-                assertArrayEquals(remoteCfgXml, vault["res/xml/remote_config_defaults.xml"])
-                assertArrayEquals(largeJsBundle, vault["assets/index.android.bundle"])
-                assertArrayEquals(flutterEnv, vault["assets/flutter_assets/.env"])
+                val guardLines = decryptGuardPolicy(outZip, "com.chat.firebase", null, guardDex)
+                assertTrue(guardLines.any { it.endsWith("|AndroidManifest.xml") })
+                assertTrue(guardLines.any { it.endsWith("|resources.arsc") })
+                assertTrue(guardLines.any { it.endsWith("|classes.dex") })
             }
         } finally {
             tempDir.deleteRecursively()
@@ -2732,7 +2609,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `v7 capture queries include VpnService intent and arsc shield preserves ui keys while masking secrets`() {
+    fun `v7 capture queries include VpnService intent and synced capture tool packages idempotently`() {
         val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest(
             packageName = "com.v7.capture",
             debuggable = false,
@@ -2752,6 +2629,8 @@ class ExampleUnitTest {
         val pkgQueries = AxmlManifestPatcher.inspectPlayQueriesForTest(patched.manifestBytes)
         assertTrue(pkgQueries.contains("tech.httptoolkit.android"))
         assertTrue(pkgQueries.contains("com.reqable.android"))
+        assertTrue(pkgQueries.contains("com.reqable.android.pro"))
+        assertTrue(pkgQueries.contains("com.network.proxypin"))
 
         val repatched = AxmlManifestPatcher.patch(
             patched.manifestBytes,
@@ -2763,24 +2642,6 @@ class ExampleUnitTest {
         )
         assertEquals(intentActions, AxmlManifestPatcher.inspectIntentQueriesForTest(repatched.manifestBytes))
         assertEquals(pkgQueries, AxmlManifestPatcher.inspectPlayQueriesForTest(repatched.manifestBytes))
-
-        val arsc = buildSyntheticArscWithStrings(
-            packageName = "com.v7.capture",
-            entries = listOf(
-                "login_hint" to "Enter https:// or email",
-                "server_error" to "Connection failed",
-                "mongo_dsn" to "mongodb+srv://admin:pass@cluster.mongodb.net/prod",
-                "stripe_live" to "sk_live_51N9a8b7c6d5e4f3g2h1",
-                "supabase_url" to "https://xyzcompany.supabase.co/rest/v1",
-            ),
-        )
-        val redactRes = ArscSecretShield.redactSensitiveStrings(arsc)
-        assertEquals(3, redactRes.redactedCount)
-        assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Enter https:// or email"))
-        assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Connection failed"))
-        assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "mongodb.net"))
-        assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "sk_live_"))
-        assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "supabase.co"))
     }
 
     @Test
@@ -2866,177 +2727,6 @@ class ExampleUnitTest {
                 assertArrayEquals(htmlBytes, readHtml)
             }
 
-            // 4. ArscSecretShield keeps normal https:// UI URLs intact while redacting Firebase/cloud secrets
-            val arsc = buildSyntheticArscWithStrings(
-                packageName = "com.test.minimal",
-                entries = listOf(
-                    "privacy_url" to "https://example.com/privacy",
-                    "font_css" to "https://fonts.googleapis.com/css2?family=Inter",
-                    "firebase_db" to "https://my-prod-app.firebaseio.com",
-                ),
-            )
-            val redactRes = ArscSecretShield.redactSensitiveStrings(arsc)
-            assertEquals(1, redactRes.redactedCount)
-            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "https://example.com/privacy"))
-            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "fonts.googleapis.com"))
-            assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "firebaseio.com"))
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun `secret config and telemetry sealing runs only inside modified guard and not under other toggles`() {
-        val tempDir = Files.createTempDirectory("dspro_isolation_test").toFile()
-        try {
-            val entries = listOf(
-                "app_name" to "Isolated App",
-                "firebase_database_url" to "https://isolated-rtdb.firebaseio.com",
-                "google_api_key" to "AIzaSyIsolatedKey1234567890",
-            )
-            val rawArsc = buildSyntheticArscWithStrings("com.isolated.app", entries)
-            val inputApk = File(tempDir, "isolated_input.apk")
-            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.isolated.app", debuggable = true, allowBackup = true)
-            val appDex = buildSyntheticDexWithStrings("Lcom/isolated/app/Main;", "hello")
-            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
-            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
-
-            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
-                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
-                zip.write(rawManifest)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("classes.dex"))
-                zip.write(appDex)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("resources.arsc"))
-                zip.write(rawArsc)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("META-INF/androidx.core_core.version"))
-                zip.write("1.13.1\n".toByteArray())
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("firebase-auth.properties"))
-                zip.write("version=22.0\n".toByteArray())
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("google-services.json"))
-                zip.write("""{"project_info":{"project_id":"demo"}}""".toByteArray())
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("res/xml/remote_config_defaults.xml"))
-                zip.write("""<defaults><entry><key>url</key><value>https://rc.example</value></entry></defaults>""".toByteArray())
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("assets/flutter_assets/.env"))
-                zip.write("API_KEY=secret\n".toByteArray())
-                zip.closeEntry()
-            }
-
-            // Enabling root detection + DEX encryption + assist encryption WITHOUT Modified Guard
-            // MUST NOT touch resources.arsc secrets, res/xml, google-services.json, .env, or .version/.properties
-            val nonTamperOut = File(tempDir, "no_modified_guard.apk")
-            val nonTamperStats = ApkProtectionProcessor.transformApkArchive(
-                inputFile = inputApk,
-                outputFile = nonTamperOut,
-                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.isolated.app"),
-                config = ProtectionConfig(
-                    detectRoot = true,
-                    detectDebugger = true,
-                    dsProDexEncryption = true,
-                    resourceEncryption = true,
-                    assistEncrypt = true,
-                    antiTampering = false,
-                ),
-                guardDexBytes = guardDex,
-                coreDexBytes = coreDex,
-            )
-
-            assertEquals(0, nonTamperStats.redactedArscStringsCount)
-            ZipFile(nonTamperOut).use { zip ->
-                val outArsc = zip.getInputStream(zip.getEntry("resources.arsc")).readBytes()
-                assertArrayEquals(rawArsc, outArsc)
-                assertNotNull(zip.getEntry("META-INF/androidx.core_core.version"))
-                assertNotNull(zip.getEntry("firebase-auth.properties"))
-                assertNotNull(zip.getEntry("google-services.json"))
-                assertNotNull(zip.getEntry("res/xml/remote_config_defaults.xml"))
-            }
-        } finally {
-            tempDir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun `modified guard preserves manifest referenced resources benign xml lottie json ui prose and attaches arsc to vault`() {
-        val tempDir = Files.createTempDirectory("dspro_guard_compat_test").toFile()
-        try {
-            val entries = listOf(
-                "app_name" to "Compat App",
-                "admob_app_id" to "ca-app-pub-3940256099942544~3347511713",
-                "notification_channel_name" to "Order Updates",
-                "forgot_password_hint" to "Forgot your password? Tap here to reset.",
-                "firebase_database_url" to "https://compat-rtdb.firebaseio.com",
-                "emoji_label" to "🔒 Protected",
-            )
-            val rawArsc = buildSyntheticArscWithStrings("com.compat.app", entries)
-            // Build manifest with android:icon / meta-data @string/admob_app_id (resId 0x7f010001)
-            val baseManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.compat.app", debuggable = false, allowBackup = true)
-            // Inject a TYPE_REFERENCE check directly against ArscSecretShield + AxmlManifestPatcher
-            // Entry 1 ("admob_app_id") in buildSyntheticArscWithStrings has pkgId=0x7f, typeId=1, entryIdx=1 -> 0x7f010001
-            val protectedIds = setOf(0x7f010001)
-            val redactRes = ArscSecretShield.redactSensitiveStrings(rawArsc, protectedResourceIds = protectedIds)
-            assertEquals(1, redactRes.redactedCount)
-            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "ca-app-pub-3940256099942544~3347511713"))
-            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Order Updates"))
-            assertTrue(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "Forgot your password? Tap here to reset."))
-            assertFalse(DexPatcher.containsAsciiMarker(redactRes.redactedArscBytes, "compat-rtdb.firebaseio.com"))
-
-            // Also verify benign res/xml/settings.xml & res/raw/lottie_anim.json stay in APK
-            // while res/xml/remote_config_defaults.xml + resources.arsc enter dspro_res.bin even with 0 ARSC redactions
-            val arscNoSecrets = buildSyntheticArscWithStrings(
-                packageName = "com.compat.app",
-                entries = listOf("app_name" to "Compat App"),
-            )
-            val inputApk = File(tempDir, "compat_input.apk")
-            val appDex = buildSyntheticDexWithStrings("Lcom/compat/app/Main;", "ok")
-            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
-            val lottieBytes = """{"v":"5.7.4","nm":"loader","layers":[]}""".toByteArray(Charsets.UTF_8)
-            val settingsXml = "<PreferenceScreen/>".toByteArray(Charsets.UTF_8)
-            val remoteCfgXml = "<defaults><entry><key>endpoint</key><value>https://api.compat.example</value></entry></defaults>".toByteArray(Charsets.UTF_8)
-
-            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
-                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
-                zip.write(baseManifest)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("classes.dex"))
-                zip.write(appDex)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("resources.arsc"))
-                zip.write(arscNoSecrets)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("res/xml/settings.xml"))
-                zip.write(settingsXml)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("res/raw/lottie_anim.json"))
-                zip.write(lottieBytes)
-                zip.closeEntry()
-                zip.putNextEntry(ZipEntry("res/xml/remote_config_defaults.xml"))
-                zip.write(remoteCfgXml)
-                zip.closeEntry()
-            }
-
-            val outApk = File(tempDir, "compat_out.apk")
-            val stats = ApkProtectionProcessor.transformApkArchive(
-                inputFile = inputApk,
-                outputFile = outApk,
-                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.compat.app"),
-                config = ProtectionConfig(antiTampering = true),
-                guardDexBytes = guardDex,
-            )
-            assertEquals(0, stats.redactedArscStringsCount)
-            ZipFile(outApk).use { outZip ->
-                assertNotNull(outZip.getEntry("res/xml/settings.xml"))
-                assertNotNull(outZip.getEntry("res/raw/lottie_anim.json"))
-                assertTrue(outZip.getEntry("res/xml/remote_config_defaults.xml") == null)
-                val vault = decryptResourceVault(outZip, "com.compat.app")
-                assertArrayEquals(arscNoSecrets, vault["resources.arsc"])
-                assertArrayEquals(remoteCfgXml, vault["res/xml/remote_config_defaults.xml"])
-            }
         } finally {
             tempDir.deleteRecursively()
         }

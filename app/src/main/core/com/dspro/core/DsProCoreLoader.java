@@ -2073,7 +2073,9 @@ final class DsProCoreLoader {
         }
         try {
             ProxySelector ps = ProxySelector.getDefault();
-            if (ps != null && !ps.getClass().getName().contains(/*O*/"GuardedProxySelector"/*O*/)) {
+            if (ps != null
+                && !ps.getClass().getName().contains(/*O*/"GuardedProxySelector"/*O*/)
+                && !ps.getClass().getName().startsWith(/*O*/"com.dspro."/*O*/)) {
                 List<Proxy> resolved = ps.select(URI.create(/*O*/"https://firebase.googleapis.com"/*O*/));
                 if (resolved != null) {
                     for (Proxy p : resolved) {
@@ -2151,6 +2153,10 @@ final class DsProCoreLoader {
             /*O*/"proxypin"/*O*/,
             /*O*/"netcapture"/*O*/,
             /*O*/"tpacketcapture"/*O*/,
+            /*O*/"httptoolkit"/*O*/,
+            /*O*/"proxyman"/*O*/,
+            /*O*/"whistle"/*O*/,
+            /*O*/"anyproxy"/*O*/,
             /*O*/"tun2socks"/*O*/,
             /*O*/"hev-socks5"/*O*/,
             /*O*/"badvpn"/*O*/
@@ -2195,7 +2201,9 @@ final class DsProCoreLoader {
                 || domains.contains(/*O*/"pcapdroid"/*O*/)
                 || domains.contains(/*O*/"proxypin"/*O*/)
                 || domains.contains(/*O*/"sslcapture"/*O*/)
-                || domains.contains(/*O*/"httptoolkit"/*O*/)) {
+                || domains.contains(/*O*/"httptoolkit"/*O*/)
+                || domains.contains(/*O*/"stormsniffer"/*O*/)
+                || domains.contains(/*O*/"tpacketcapture"/*O*/)) {
                 return true;
             }
         } catch (Throwable ignored) {
@@ -2214,14 +2222,17 @@ final class DsProCoreLoader {
                 /*O*/"com.guoshi.httpcanary.premium"/*O*/,
                 /*O*/"com.guoshi.httpcanary.pro"/*O*/,
                 /*O*/"com.guoshi.httpcanary.mod"/*O*/,
+                /*O*/"com.httpcanary.pro"/*O*/,
                 /*O*/"app.greyshirts.sslcapture"/*O*/,
                 /*O*/"app.greyshirts.sslcapture.pro"/*O*/,
                 /*O*/"com.emanuelef.remote_capture"/*O*/,
                 /*O*/"com.emanuelef.remote_capture.debug"/*O*/,
                 /*O*/"com.reqable.android"/*O*/,
                 /*O*/"com.reqable.android.pro"/*O*/,
+                /*O*/"com.reqable.android.debug"/*O*/,
                 /*O*/"com.network.proxy"/*O*/,
                 /*O*/"com.network.proxypin"/*O*/,
+                /*O*/"com.network.proxy.pin"/*O*/,
                 /*O*/"com.minhui.networkcapture"/*O*/,
                 /*O*/"com.minhui.networkcapture.pro"/*O*/,
                 /*O*/"com.huaban.networkcapture"/*O*/,
@@ -2229,6 +2240,7 @@ final class DsProCoreLoader {
                 /*O*/"jp.co.taosoftware.android.packetcapturepro"/*O*/,
                 /*O*/"com.egorovandreyrm.pcapremote"/*O*/,
                 /*O*/"org.sandroproxy.drony"/*O*/,
+                /*O*/"org.sandroproxy.proxy"/*O*/,
                 /*O*/"com.evbadroid.proxymon"/*O*/,
                 /*O*/"com.xk72.charles"/*O*/,
                 /*O*/"org.proxydroid"/*O*/,
@@ -2273,6 +2285,10 @@ final class DsProCoreLoader {
             || s.contains(/*O*/"stormsniffer"/*O*/)
             || s.contains(/*O*/"httptoolkit"/*O*/)
             || s.contains(/*O*/"mitmproxy"/*O*/)
+            || s.contains(/*O*/"proxyman"/*O*/)
+            || s.contains(/*O*/"charles"/*O*/)
+            || s.contains(/*O*/"fiddler"/*O*/)
+            || s.contains(/*O*/"burp"/*O*/)
             || s.contains(/*O*/"sandroproxy"/*O*/)
             || s.contains(/*O*/"pcapremote"/*O*/)
             || s.contains(/*O*/"proxymon"/*O*/);
@@ -2391,6 +2407,11 @@ final class DsProCoreLoader {
             || info.contains(/*O*/"burpsuite"/*O*/)
             || info.contains(/*O*/"charles"/*O*/)
             || info.contains(/*O*/"fiddler"/*O*/)
+            || info.contains(/*O*/"proxyman"/*O*/)
+            || info.contains(/*O*/"whistle"/*O*/)
+            || info.contains(/*O*/"anyproxy"/*O*/)
+            || info.contains(/*O*/"zaproxy"/*O*/)
+            || info.contains(/*O*/"owasp"/*O*/)
             || info.contains(/*O*/"do_not_trust"/*O*/)
             || info.contains(/*O*/"netcapture"/*O*/)
             || info.contains(/*O*/"sslcapture"/*O*/)

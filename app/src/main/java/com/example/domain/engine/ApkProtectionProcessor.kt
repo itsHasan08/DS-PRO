@@ -36,7 +36,6 @@ data class ArchiveTransformStats(
     val encryptedStringsCount: Int,
     val encryptedResourceCount: Int,
     val encryptedAssistCount: Int = 0,
-    val redactedArscStringsCount: Int = 0,
     val cfoTransformedUnits: Int,
     val cfoMethodsScanned: Int,
     val injectedGuardDexName: String?,
@@ -219,17 +218,12 @@ class ApkProtectionProcessor(
             )
         }
 
-        if (config.stripDexDebug || config.controlFlowObfuscation || config.resourceEncryption || stats.redactedArscStringsCount > 0) {
+        if (config.stripDexDebug || config.controlFlowObfuscation || config.resourceEncryption) {
             val binaryParts = buildList {
                 if (config.stripDexDebug) add("Strip DEX Debug (${stats.dexDebugItemsCleared} symbols)")
                 if (config.controlFlowObfuscation) add("Obfuscation (${stats.cfoTransformedUnits} edges / ${stats.cfoMethodsScanned} methods)")
-                if (config.resourceEncryption || stats.redactedArscStringsCount > 0) {
-                    val arscSuffix = if (stats.redactedArscStringsCount > 0) {
-                        " + ${stats.redactedArscStringsCount} Firebase/API secrets masked"
-                    } else {
-                        ""
-                    }
-                    add("Resource Encryption (${stats.encryptedResourceCount} assets$arscSuffix)")
+                if (config.resourceEncryption) {
+                    add("Resource Encryption (${stats.encryptedResourceCount} assets)")
                 }
             }
             steps += ProtectionStepResult(
@@ -474,7 +468,6 @@ class ApkProtectionProcessor(
             var encryptedStringsCount = 0
             var encryptedResourceCount = 0
             var encryptedAssistCount = 0
-            var redactedArscStringsCount = 0
             var debuggableDisabled = false
             var guardProviderInjected = false
             var coreProtectionInjected = false
@@ -485,7 +478,6 @@ class ApkProtectionProcessor(
             var originalFactoryClass = ""
             var injectedGuardDexName: String? = null
             val canMountResourceVault = config.requiresGuardDex || config.requiresCoreDexContainer
-            val antiAiShieldActive = config.antiTampering
 
             val collectedDex = mutableListOf<Pair<String, ByteArray>>()
             val deferredDexoptProfiles = mutableListOf<Pair<String, ByteArray>>()
@@ -493,7 +485,6 @@ class ApkProtectionProcessor(
             var manifestBytes: ByteArray? = null
             var preservedGuardPolicyBytes: ByteArray? = null
             var preservedResVaultBytes: ByteArray? = null
-            var savedRawArscBytes: ByteArray? = null
             var previousGuardClass: String? = null
 
             ZipFile(inputFile).use { zipIn ->
@@ -526,28 +517,6 @@ class ApkProtectionProcessor(
                     }
                     val replaceGuardArtifacts = inputHasGuardProvider && config.requiresGuardDex
 
-                    val manifestProtectedResIds = if (antiAiShieldActive) {
-                        AxmlManifestPatcher.collectReferencedResourceIds(rawManifestInitial)
-                    } else {
-                        emptySet()
-                    }
-                    val manifestProtectedResPaths = hashSetOf<String>()
-                    val preloadedArscResult = if (antiAiShieldActive) {
-                        zipIn.getEntry("resources.arsc")?.let { arscEntry ->
-                            val rawArsc = zipIn.getInputStream(arscEntry).use { it.readBytes() }
-                            rawArsc to ArscSecretShield.redactSensitiveStrings(
-                                arscBytes = rawArsc,
-                                protectedResourceIds = manifestProtectedResIds,
-                                protectedPathsOut = manifestProtectedResPaths,
-                            )
-                        }
-                    } else {
-                        null
-                    }
-                    if (preloadedArscResult != null) {
-                        savedRawArscBytes = preloadedArscResult.first
-                    }
-
                     onStageProgress?.invoke(22, "Streaming entries & hardening DEX...")
                     val totalEntries = zipIn.size().coerceAtLeast(1)
                     var processedEntries = 0
@@ -578,8 +547,7 @@ class ApkProtectionProcessor(
                         if (isV1SignatureEntry(name) ||
                             name == "assets/libjiagu.so" ||
                             (replaceGuardArtifacts && name == guardAssetName) ||
-                            ((config.requiresAssetVault || antiAiShieldActive) && name == resAssetName) ||
-                            (config.antiTampering && isBuildMetadataLeakEntry(name.lowercase()))
+                            (config.requiresAssetVault && name == resAssetName)
                         ) {
                             continue
                         }
@@ -588,7 +556,7 @@ class ApkProtectionProcessor(
                             preservedGuardPolicyBytes = zipIn.getInputStream(entry).use { it.readBytes() }
                             continue
                         }
-                        if (!(config.requiresAssetVault || antiAiShieldActive) && name == resAssetName) {
+                        if (!config.requiresAssetVault && name == resAssetName) {
                             preservedResVaultBytes = zipIn.getInputStream(entry).use { it.readBytes() }
                             continue
                         }
@@ -630,90 +598,46 @@ class ApkProtectionProcessor(
                         }
 
                         if (name == "resources.arsc") {
-                            val rawArscBytes = preloadedArscResult?.first
-                                ?: zipIn.getInputStream(entry).use { it.readBytes() }
-                            savedRawArscBytes = rawArscBytes
                             val trackIntegrity = config.antiTampering && isIntegrityTrackedEntry(name)
-                            val arscToWrite = if (antiAiShieldActive) {
-                                val redactResult = preloadedArscResult?.second
-                                    ?: ArscSecretShield.redactSensitiveStrings(
-                                        arscBytes = rawArscBytes,
-                                        protectedResourceIds = manifestProtectedResIds,
-                                        protectedPathsOut = manifestProtectedResPaths,
-                                    )
-                                if (redactResult.redactedCount > 0) {
-                                    redactedArscStringsCount += redactResult.redactedCount
-                                    encryptedResourceAssets += VaultAssetEntry(
-                                        name = "resources.arsc",
-                                        bytes = rawArscBytes,
-                                        keepStored = true,
-                                    )
-                                    redactResult.redactedArscBytes
-                                } else {
-                                    rawArscBytes
+                            if (entry.method == ZipEntry.STORED && entry.size >= 0 && entry.crc >= 0) {
+                                val digest = streamStoredZipEntry(
+                                    countingOut = countingOut,
+                                    zipOut = zipOut,
+                                    written = written,
+                                    name = name,
+                                    size = entry.size,
+                                    crc = entry.crc,
+                                    zipIn = zipIn,
+                                    entry = entry,
+                                    copyBuf = copyBuf,
+                                    computeSha256 = trackIntegrity,
+                                )
+                                if (digest != null) {
+                                    integrityLines += "$digest|$name"
                                 }
                             } else {
-                                rawArscBytes
-                            }
-                            if (writeZipBytes(countingOut, zipOut, written, name, arscToWrite, keepStored = true)) {
-                                if (trackIntegrity) {
-                                    integrityLines += "${sha256Hex(arscToWrite)}|$name"
+                                val rawArscBytes = zipIn.getInputStream(entry).use { it.readBytes() }
+                                if (writeZipBytes(countingOut, zipOut, written, name, rawArscBytes, keepStored = true)) {
+                                    if (trackIntegrity) {
+                                        integrityLines += "${sha256Hex(rawArscBytes)}|$name"
+                                    }
                                 }
                             }
                             continue
                         }
 
-                        val lowerName = name.lowercase()
                         val captureForResource = config.resourceEncryption && isEncryptableAsset(name, entry)
                         val captureForAssist = config.assistEncrypt && isAssistEncryptableAsset(name)
-                        val rawOrRootCandidate = antiAiShieldActive &&
-                            lowerName !in manifestProtectedResPaths &&
-                            couldBeSensitiveRawOrRootConfig(lowerName)
-                        if (captureForResource || captureForAssist || rawOrRootCandidate) {
+                        if (captureForResource || captureForAssist) {
                             val assetData = zipIn.getInputStream(entry).use { it.readBytes() }
-                            val captureRootOrRawSecret = rawOrRootCandidate &&
-                                isSensitiveRawOrRootConfig(lowerName, assetData, manifestProtectedResPaths)
-                            if (captureForResource || captureForAssist || captureRootOrRawSecret) {
-                                val wasStored = entry.method == ZipEntry.STORED
-                                encryptedResourceAssets += VaultAssetEntry(
-                                    name = name,
-                                    bytes = assetData,
-                                    keepStored = wasStored,
-                                )
-                                if (captureForResource) encryptedResourceCount++
-                                if (captureForAssist) encryptedAssistCount++
-                                continue
-                            }
-                            val trackIntegrity = config.antiTampering && isIntegrityTrackedEntry(name)
-                            val keepStored = entry.method == ZipEntry.STORED || name.endsWith(".so")
-                            if (writeZipBytes(countingOut, zipOut, written, name, assetData, keepStored = keepStored)) {
-                                if (trackIntegrity) {
-                                    integrityLines += "${sha256Hex(assetData)}|$name"
-                                }
-                            }
-                            continue
-                        }
-
-                        if (antiAiShieldActive &&
-                            name.startsWith("assets/") &&
-                            !isProtectedSystemOrEngineAsset(lowerName)
-                        ) {
-                            val assetData = zipIn.getInputStream(entry).use { it.readBytes() }
-                            if (containsSensitiveSecretBytes(assetData)) {
-                                encryptedResourceAssets += VaultAssetEntry(
-                                    name = name,
-                                    bytes = assetData,
-                                    keepStored = entry.method == ZipEntry.STORED,
-                                )
-                                continue
-                            }
-                            val trackIntegrity = config.antiTampering && isIntegrityTrackedEntry(name)
-                            val keepStored = entry.method == ZipEntry.STORED
-                            if (writeZipBytes(countingOut, zipOut, written, name, assetData, keepStored = keepStored)) {
-                                if (trackIntegrity) {
-                                    integrityLines += "${sha256Hex(assetData)}|$name"
-                                }
-                            }
+                            val wasStored = entry.method == ZipEntry.STORED
+                            encryptedResourceAssets += VaultAssetEntry(
+                                name = name,
+                                bytes = assetData,
+                                keepStored = wasStored,
+                            )
+                            if (captureForResource) encryptedResourceCount++
+                            if (captureForAssist) encryptedAssistCount++
                             continue
                         }
 
@@ -763,21 +687,7 @@ class ApkProtectionProcessor(
 
                     val rawManifest = manifestBytes ?: rawManifestInitial
 
-                    val shouldWriteResourceVault = canMountResourceVault && encryptedResourceAssets.isNotEmpty()
-                    if (shouldWriteResourceVault &&
-                        savedRawArscBytes != null &&
-                        ArscSecretShield.isValidArsc(savedRawArscBytes) &&
-                        encryptedResourceAssets.none { it.name == "resources.arsc" }
-                    ) {
-                        encryptedResourceAssets.add(
-                            0,
-                            VaultAssetEntry(
-                                name = "resources.arsc",
-                                bytes = savedRawArscBytes,
-                                keepStored = true,
-                            ),
-                        )
-                    }
+                    val shouldWriteResourceVault = canMountResourceVault && config.requiresAssetVault && encryptedResourceAssets.isNotEmpty()
                     val effectiveInjectGuard = config.requiresRuntimeGuard || (!config.requiresCoreDexContainer && shouldWriteResourceVault)
                     val shouldEmbedIdentifier = config.activeToggleCount > 0
                     val hasTestOnlyFlag = AxmlManifestPatcher.hasTestOnlyTrue(rawManifest)
@@ -1167,7 +1077,6 @@ class ApkProtectionProcessor(
                 encryptedStringsCount = encryptedStringsCount,
                 encryptedResourceCount = encryptedResourceCount,
                 encryptedAssistCount = encryptedAssistCount,
-                redactedArscStringsCount = redactedArscStringsCount,
                 cfoTransformedUnits = cfoTransformedUnits,
                 cfoMethodsScanned = cfoMethodsScanned,
                 injectedGuardDexName = injectedGuardDexName,
@@ -1233,305 +1142,6 @@ class ApkProtectionProcessor(
         private fun isAssistEncryptableAsset(name: String): Boolean {
             if (!name.startsWith("assets/")) return false
             return !isProtectedSystemOrEngineAsset(name.lowercase())
-        }
-
-        private fun isBuildMetadataLeakEntry(lower: String): Boolean {
-            if (lower == "debugprobeskt.bin" ||
-                lower == "kotlin-tooling-metadata.json" ||
-                lower == "version-control-info.textproto" ||
-                lower == "stamp-cert-sha256" ||
-                lower == "build-data.properties" ||
-                lower == "meta-inf/version-control-info.textproto" ||
-                lower.startsWith("meta-inf/com/google/firebase") ||
-                lower.startsWith("meta-inf/com.google.firebase") ||
-                lower.startsWith("meta-inf/com/android/build") ||
-                lower.startsWith("meta-inf/proguard/") ||
-                lower.startsWith("meta-inf/maven/")
-            ) {
-                return true
-            }
-            if (lower.startsWith("meta-inf/") && (lower.endsWith(".version") || lower.endsWith(".properties"))) {
-                return true
-            }
-            if (lower.indexOf('/') < 0 && lower.endsWith(".properties")) {
-                return lower.startsWith("firebase") ||
-                    lower.startsWith("play-services") ||
-                    lower.startsWith("transport-") ||
-                    lower.startsWith("protolite-") ||
-                    lower.startsWith("gms-") ||
-                    lower.startsWith("google-") ||
-                    lower.startsWith("ads-") ||
-                    lower.startsWith("user-messaging-platform") ||
-                    lower.startsWith("app-distribution") ||
-                    lower == "crashlytics.properties" ||
-                    lower == "fabric.properties" ||
-                    lower == "secrets.properties" ||
-                    lower == "billing.properties" ||
-                    lower == "core.properties" ||
-                    lower == "client_analytics.properties" ||
-                    lower == "messaging_event.properties" ||
-                    lower == "builddef.properties" ||
-                    lower == "git.properties" ||
-                    lower == "build.properties"
-            }
-            return false
-        }
-
-        private fun isSensitiveRawOrRootConfig(lower: String): Boolean {
-            if (lower == "google-services.json" ||
-                lower == "firebase.json" ||
-                lower == "firebase_options.json" ||
-                lower == "secrets.json" ||
-                lower == "config.json" ||
-                lower == "app_config.json" ||
-                lower == "env.json" ||
-                lower == "api_config.json" ||
-                lower == "endpoints.json" ||
-                lower == "amplifyconfiguration.json" ||
-                lower == "awsconfiguration.json" ||
-                lower == ".env" ||
-                lower.startsWith(".env.")
-            ) {
-                return true
-            }
-            if (lower.indexOf('/') < 0 &&
-                (lower.endsWith(".yml") ||
-                    lower.endsWith(".yaml") ||
-                    lower.endsWith(".toml") ||
-                    lower.endsWith(".pem") ||
-                    lower.endsWith(".key") ||
-                    lower.endsWith(".cer") ||
-                    lower.endsWith(".der") ||
-                    lower.endsWith(".p12") ||
-                    lower.endsWith(".pfx") ||
-                    lower.endsWith(".bks") ||
-                    lower.endsWith(".jks"))
-            ) {
-                return true
-            }
-            if (lower.startsWith("assets/flutter_assets/")) {
-                val fileName = lower.substringAfterLast('/')
-                if (fileName == "kernel_blob.bin" ||
-                    fileName == "vm_snapshot_data" ||
-                    fileName == "isolate_snapshot_data" ||
-                    fileName == "vm_snapshot_instr" ||
-                    fileName == "isolate_snapshot_instr" ||
-                    fileName == "assetmanifest.json" ||
-                    fileName == "assetmanifest.bin" ||
-                    fileName == "fontmanifest.json" ||
-                    fileName == "notices" ||
-                    fileName == "notices.z"
-                ) {
-                    return false
-                }
-                if (fileName == ".env" ||
-                    fileName.startsWith(".env.") ||
-                    lower.endsWith(".env") ||
-                    lower.endsWith(".yaml") ||
-                    lower.endsWith(".yml") ||
-                    lower.endsWith(".toml") ||
-                    lower.endsWith(".properties") ||
-                    lower.endsWith(".ini") ||
-                    lower.endsWith(".cfg") ||
-                    lower.endsWith(".conf") ||
-                    lower.endsWith(".pem") ||
-                    lower.endsWith(".key") ||
-                    lower.endsWith(".der") ||
-                    lower.endsWith(".p12") ||
-                    lower.endsWith(".pfx") ||
-                    lower.endsWith(".bks") ||
-                    lower.endsWith(".jks") ||
-                    fileName == "google-services.json" ||
-                    fileName == "firebase.json" ||
-                    fileName == "firebase_options.json" ||
-                    fileName == "secrets.json" ||
-                    fileName == "config.json" ||
-                    fileName == "app_config.json" ||
-                    fileName == "env.json" ||
-                    fileName == "api_config.json" ||
-                    fileName == "endpoints.json"
-                ) {
-                    return true
-                }
-                if ((lower.endsWith(".json") || lower.endsWith(".xml") || lower.endsWith(".txt")) &&
-                    (fileName.contains("secret") ||
-                        fileName.contains("config") ||
-                        fileName.contains("firebase") ||
-                        fileName.contains("credential") ||
-                        fileName.contains("endpoint") ||
-                        fileName.contains("apikey") ||
-                        fileName.contains("api_key"))
-                ) {
-                    return true
-                }
-            }
-            if (lower.startsWith("res/xml/") && lower.endsWith(".xml")) {
-                return true
-            }
-            if (lower.startsWith("res/raw/")) {
-                val isMediaOrFont = lower.endsWith(".mp3") ||
-                    lower.endsWith(".ogg") ||
-                    lower.endsWith(".wav") ||
-                    lower.endsWith(".mp4") ||
-                    lower.endsWith(".aac") ||
-                    lower.endsWith(".m4a") ||
-                    lower.endsWith(".flac") ||
-                    lower.endsWith(".png") ||
-                    lower.endsWith(".jpg") ||
-                    lower.endsWith(".jpeg") ||
-                    lower.endsWith(".webp") ||
-                    lower.endsWith(".gif") ||
-                    lower.endsWith(".ttf") ||
-                    lower.endsWith(".otf")
-                return !isMediaOrFont
-            }
-            return false
-        }
-
-        private fun couldBeSensitiveRawOrRootConfig(lower: String): Boolean =
-            isSensitiveRawOrRootConfig(lower)
-
-        private fun isSensitiveRawOrRootConfig(
-            lower: String,
-            bytes: ByteArray,
-            protectedPaths: Set<String>,
-        ): Boolean {
-            if (lower in protectedPaths) return false
-            if (lower.startsWith("res/xml/") && lower.endsWith(".xml")) {
-                val fileName = lower.substringAfterLast('/')
-                val isCriticalOrBenignXml = fileName == "network_security_config.xml" ||
-                    fileName == "backup_rules.xml" ||
-                    fileName == "data_extraction_rules.xml" ||
-                    fileName == "file_paths.xml" ||
-                    fileName == "provider_paths.xml" ||
-                    fileName == "paths.xml" ||
-                    fileName == "shortcuts.xml" ||
-                    fileName == "searchable.xml" ||
-                    fileName == "authenticator.xml" ||
-                    fileName == "syncadapter.xml" ||
-                    fileName == "splits.xml" ||
-                    fileName == "keep.xml" ||
-                    fileName == "device_admin.xml" ||
-                    fileName == "locales_config.xml" ||
-                    fileName == "gma_ad_services_config.xml" ||
-                    fileName.contains("paths") ||
-                    fileName.contains("settings") ||
-                    fileName.contains("preference")
-                if (isCriticalOrBenignXml) {
-                    return containsSensitiveSecretBytes(bytes)
-                }
-                return fileName.contains("remote_config") ||
-                    fileName.contains("firebase") ||
-                    fileName.contains("analytics") ||
-                    fileName.contains("tracker") ||
-                    fileName.contains("defaults") ||
-                    fileName.contains("secret") ||
-                    fileName.contains("endpoint") ||
-                    fileName.contains("config") ||
-                    fileName.contains("api") ||
-                    fileName.contains("keys") ||
-                    fileName.contains("auth") ||
-                    fileName.contains("env") ||
-                    containsSensitiveSecretBytes(bytes)
-            }
-            if (lower.startsWith("res/raw/")) {
-                val fileName = lower.substringAfterLast('/')
-                val hasExplicitSecretName = fileName.contains("firebase") ||
-                    fileName.contains("google-services") ||
-                    fileName.contains("google_services") ||
-                    fileName.contains("remote_config") ||
-                    fileName.contains("secret") ||
-                    fileName.contains("credential") ||
-                    fileName.contains("apikey") ||
-                    fileName.contains("api_key") ||
-                    fileName.contains("endpoints") ||
-                    fileName.contains("api_config") ||
-                    fileName.contains("app_config") ||
-                    fileName.startsWith(".env") ||
-                    fileName.endsWith(".env") ||
-                    lower.endsWith(".properties") ||
-                    lower.endsWith(".pem") ||
-                    lower.endsWith(".key") ||
-                    lower.endsWith(".crt") ||
-                    lower.endsWith(".cer") ||
-                    lower.endsWith(".der") ||
-                    lower.endsWith(".p12") ||
-                    lower.endsWith(".pfx") ||
-                    lower.endsWith(".bks") ||
-                    lower.endsWith(".jks")
-                if (hasExplicitSecretName) return true
-                val isInspectableConfigExt = lower.endsWith(".json") ||
-                    lower.endsWith(".xml") ||
-                    lower.endsWith(".txt") ||
-                    lower.endsWith(".cfg") ||
-                    lower.endsWith(".conf") ||
-                    lower.endsWith(".ini") ||
-                    lower.endsWith(".yaml") ||
-                    lower.endsWith(".yml") ||
-                    lower.endsWith(".toml") ||
-                    lower.endsWith(".js")
-                return isInspectableConfigExt &&
-                    bytes.size <= 4 * 1024 * 1024 &&
-                    containsSensitiveSecretBytes(bytes)
-            }
-            return isSensitiveRawOrRootConfig(lower)
-        }
-
-        private val SENSITIVE_ASCII_NEEDLES = arrayOf(
-            "firebaseio.com",
-            "firebasedatabase.app",
-            "firebaseapp.com",
-            "firebasestorage.",
-            "firestore.googleapis.com",
-            "identitytoolkit.googleapis.com",
-            "fcm.googleapis.com",
-            "firebaseremoteconfig.googleapis.com",
-            "appspot.com",
-            "cloudfunctions.net",
-            "apps.googleusercontent.com",
-            "aizasy",
-            "google_api_key",
-            "firebase_database_url",
-            "firebaseconfig",
-            "firebaseoptions",
-            "messaging_sender_id",
-            "storage_bucket",
-            "project_id",
-            "api_key",
-            "apikey",
-            "secret_key",
-            "client_secret",
-            "supabase.co",
-            "appwrite.io",
-            "ca-app-pub-",
-            "pk_live_",
-            "sk_live_",
-            "ghp_",
-            "xoxb-",
-            "xoxp-",
-            "mongodb://",
-            "postgres://",
-            "redis://",
-            "-----begin ",
-        )
-
-        private fun containsSensitiveSecretBytes(bytes: ByteArray): Boolean {
-            if (bytes.isEmpty() || bytes.size > 64 * 1024 * 1024) return false
-            val chunkSize = 256 * 1024
-            val overlap = 64
-            var start = 0
-            while (start < bytes.size) {
-                val end = minOf(bytes.size, start + chunkSize)
-                val text = String(bytes, start, end - start, Charsets.ISO_8859_1).lowercase()
-                for (needle in SENSITIVE_ASCII_NEEDLES) {
-                    if (text.contains(needle)) {
-                        return true
-                    }
-                }
-                if (end >= bytes.size) break
-                start = end - overlap
-            }
-            return false
         }
 
         fun findPolymorphicSlotOffset(dexBytes: ByteArray, sentinel: ByteArray): Int {
