@@ -44,6 +44,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
                 resourceBridge
             );
             DsProCoreLoader.wipeBuffers(bundle.dexBuffers);
+            DsProCoreLoader.eraseInMemoryDexHeadersIfNativeEnabled(bundle.metadata.nativeEnabled);
             ClassLoader hostShell = new DsProHostClassLoader(librarySearchPath, cl, memLoader);
 
             AppComponentFactory origFactory = null;

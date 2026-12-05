@@ -283,7 +283,11 @@ final class DsProCoreLoader {
 
     static void eraseInMemoryDexHeadersIfArmed() {
         CoreMetadata meta = cachedMetadata;
-        if (meta != null && meta.nativeEnabled && DsProNative.isLoaded()) {
+        eraseInMemoryDexHeadersIfNativeEnabled(meta != null && meta.nativeEnabled);
+    }
+
+    static void eraseInMemoryDexHeadersIfNativeEnabled(boolean nativeEnabled) {
+        if (nativeEnabled && DsProNative.isLoaded()) {
             DsProNative.eraseMemoryDexHeaders();
         }
     }
@@ -1493,21 +1497,40 @@ final class DsProCoreLoader {
 
     private static byte[] inflateBytes(byte[] compressed) throws Exception {
         Inflater inflater = new Inflater();
-        try (ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(compressed.length * 2, 4096))) {
+        byte[] out = new byte[Math.max(compressed.length * 2, 4096)];
+        byte[] chunk = new byte[16 * 1024];
+        int total = 0;
+        try {
             inflater.setInput(compressed);
-            byte[] buf = new byte[16 * 1024];
             while (!inflater.finished()) {
-                int count = inflater.inflate(buf);
+                int count = inflater.inflate(chunk);
                 if (count == 0) {
                     if (inflater.needsInput() || inflater.needsDictionary()) {
                         throw new IllegalStateException("Truncated compressed DEX payload.");
                     }
                     break;
                 }
-                out.write(buf, 0, count);
+                if (total + count > out.length) {
+                    int nextCap = Math.max(out.length * 2, total + count);
+                    byte[] grown = new byte[nextCap];
+                    System.arraycopy(out, 0, grown, 0, total);
+                    Arrays.fill(out, (byte) 0);
+                    out = grown;
+                }
+                System.arraycopy(chunk, 0, out, total, count);
+                total += count;
             }
-            return out.toByteArray();
+            if (total == out.length) {
+                byte[] res = out;
+                out = null;
+                return res;
+            }
+            byte[] exact = new byte[total];
+            System.arraycopy(out, 0, exact, 0, total);
+            return exact;
         } finally {
+            wipe(out);
+            wipe(chunk);
             inflater.end();
         }
     }

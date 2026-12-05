@@ -3428,7 +3428,12 @@ class ExampleUnitTest {
             "pipe2(pipeFds, O_CLOEXEC)",
             "gDexHeadersArmed",
             "kFlagAntiDump | kFlagNativeProtection",
+            "memset(rwPtr, 0, 32)",
+            "memset(rwPtr + 40, 0, 4)",
+            "memset(rwPtr + 60, 0, 4)",
+            "MADV_DONTDUMP",
             "[anon:scudo",
+            "[heap]",
             "/dev/ashmem",
             "perms[3] != 'p' && perms[3] != 's'",
         ).forEach { required ->
@@ -3440,7 +3445,8 @@ class ExampleUnitTest {
             File("src/main/core/com/dspro/core/DsProCoreLoader.java"),
             File("app/src/main/core/com/dspro/core/DsProCoreLoader.java"),
         ).first { it.isFile }.readText(Charsets.UTF_8)
-        assertTrue(coreLoader.contains("if (meta != null && meta.nativeEnabled && DsProNative.isLoaded())"))
+        assertTrue(coreLoader.contains("if (nativeEnabled && DsProNative.isLoaded())"))
+        assertTrue(coreLoader.contains("Arrays.fill(out, (byte) 0)"))
         assertTrue(coreLoader.contains("DsProNative.pollNativeStatus()"))
 
         val guardProvider = listOf(
