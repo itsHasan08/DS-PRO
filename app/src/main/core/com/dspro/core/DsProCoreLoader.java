@@ -283,7 +283,7 @@ final class DsProCoreLoader {
 
     static void eraseInMemoryDexHeadersIfArmed() {
         CoreMetadata meta = cachedMetadata;
-        if (meta != null && meta.nativeEnabled && meta.antiDumpEnabled && DsProNative.isLoaded()) {
+        if (meta != null && meta.nativeEnabled && DsProNative.isLoaded()) {
             DsProNative.eraseMemoryDexHeaders();
         }
     }
@@ -559,6 +559,7 @@ final class DsProCoreLoader {
         }
         verifyGuardBindingIfRequired(ctx, cachedMetadata);
         mountEncryptedResources(ctx);
+        eraseInMemoryDexHeadersIfArmed();
         if (app != null) {
             attachResourcesIfMounted(app);
             try {
@@ -656,7 +657,17 @@ final class DsProCoreLoader {
     }
 
     static void startCoreWatchdog(final String apkPath, final String dataDir, final String packageName, final boolean strictAntiDump) {
-        startCoreWatchdog(apkPath, dataDir, packageName, strictAntiDump, false);
+        startCoreWatchdog(apkPath, dataDir, packageName, strictAntiDump, false, false);
+    }
+
+    static void startCoreWatchdog(
+        final String apkPath,
+        final String dataDir,
+        final String packageName,
+        final boolean strictAntiDump,
+        final boolean antiTamperingEnabled
+    ) {
+        startCoreWatchdog(apkPath, dataDir, packageName, strictAntiDump, antiTamperingEnabled, false);
     }
 
     static synchronized void startCoreWatchdog(
@@ -664,7 +675,8 @@ final class DsProCoreLoader {
         final String dataDir,
         final String packageName,
         final boolean strictAntiDump,
-        final boolean antiTamperingEnabled
+        final boolean antiTamperingEnabled,
+        final boolean nativeEnabled
     ) {
         if (coreWatchdogStarted || isIsolatedProcess()) {
             return;
@@ -680,8 +692,8 @@ final class DsProCoreLoader {
                         long sleepMs;
                         if (cycle == 0) {
                             sleepMs = 0L;
-                        } else if (antiTamperingEnabled || strictAntiDump) {
-                            sleepMs = (cycle < 3) ? 800L : 2200L;
+                        } else if (antiTamperingEnabled || strictAntiDump || nativeEnabled) {
+                            sleepMs = (cycle < 3) ? 700L : 2000L;
                         } else {
                             sleepMs = (cycle < 3) ? 1500L : 5000L;
                         }
@@ -692,6 +704,15 @@ final class DsProCoreLoader {
                         return;
                     }
                     try {
+                        if (nativeEnabled && DsProNative.isLoaded()) {
+                            if (cycle >= 1 && (cycle % 3 == 0)) {
+                                DsProNative.eraseMemoryDexHeaders();
+                            }
+                            if (DsProNative.pollNativeStatus() != 0) {
+                                fatalTerminate(mainHandler, /*O*/"Native runtime threat blocked"/*O*/);
+                                return;
+                            }
+                        }
                         boolean guardMonActive = isGuardWatchdogActive();
                         if (antiTamperingEnabled && !guardMonActive) {
                             Context appCtx = tryResolveCurrentApplication();
@@ -702,10 +723,11 @@ final class DsProCoreLoader {
                                 return;
                             }
                         }
-                        boolean deepScan = (strictAntiDump || antiTamperingEnabled)
-                            ? ((cycle == 0) || (cycle % 8 == 0))
+                        boolean effectiveAntiDump = strictAntiDump || nativeEnabled;
+                        boolean deepScan = (effectiveAntiDump || antiTamperingEnabled)
+                            ? ((cycle == 0) || (cycle % 6 == 0))
                             : (cycle % 16 == 0);
-                        String threat = detectRuntimeThreat(apkPath, dataDir, packageName, strictAntiDump, deepScan, false, cycle > 0 && !guardMonActive);
+                        String threat = detectRuntimeThreat(apkPath, dataDir, packageName, effectiveAntiDump, deepScan, false, cycle > 0 && !guardMonActive);
                         if (threat != null) {
                             fatalTerminate(mainHandler, threat);
                             return;
@@ -1032,8 +1054,8 @@ final class DsProCoreLoader {
                     Context resolvedCtx = (context != null) ? context : tryResolveCurrentApplication();
                     enforcePreDecryptAntiCapture(resolvedCtx);
                 }
-                if (antiDumpEnabled) {
-                    enforcePreDecryptAntiDump(apkPath, dataDir, packageName, true);
+                if (antiDumpEnabled || nativeEnabled) {
+                    enforcePreDecryptAntiDump(apkPath, dataDir, packageName, antiDumpEnabled || nativeEnabled);
                 }
                 if (requireGuard && !hasGuardAsset) {
                     throw new SecurityException(/*O*/"Security check: Guard policy missing"/*O*/);

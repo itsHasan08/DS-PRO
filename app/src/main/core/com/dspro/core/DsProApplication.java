@@ -61,12 +61,14 @@ public class DsProApplication extends Application {
                 }
             }
             DsProCoreLoader.markInitialized(base.getPackageName(), bundle.metadata, base.getClassLoader(), factory);
+            DsProCoreLoader.eraseInMemoryDexHeadersIfArmed();
             DsProCoreLoader.startCoreWatchdog(
                 base.getPackageCodePath(),
                 dataDir,
                 base.getPackageName(),
                 bundle.metadata.antiDumpEnabled,
-                bundle.metadata.antiTamperingEnabled
+                bundle.metadata.antiTamperingEnabled,
+                bundle.metadata.nativeEnabled
             );
         }
 
@@ -116,6 +118,7 @@ public class DsProApplication extends Application {
             bindRealApplicationToSystem(realApplication);
             realApplication.onCreate();
         }
+        DsProCoreLoader.eraseInMemoryDexHeadersIfArmed();
     }
 
     @Override

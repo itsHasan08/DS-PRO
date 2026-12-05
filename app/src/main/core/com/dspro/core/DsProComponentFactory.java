@@ -68,12 +68,14 @@ public final class DsProComponentFactory extends AppComponentFactory {
                 }
             }
             DsProCoreLoader.markInitialized(aInfo.packageName, bundle.metadata, finalLoader, origFactory);
+            DsProCoreLoader.eraseInMemoryDexHeadersIfArmed();
             DsProCoreLoader.startCoreWatchdog(
                 aInfo.sourceDir,
                 aInfo.dataDir,
                 aInfo.packageName,
                 bundle.metadata.antiDumpEnabled,
-                bundle.metadata.antiTamperingEnabled
+                bundle.metadata.antiTamperingEnabled,
+                bundle.metadata.nativeEnabled
             );
             Thread.currentThread().setContextClassLoader(finalLoader);
             return finalLoader;

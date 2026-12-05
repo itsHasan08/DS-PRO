@@ -149,6 +149,17 @@ public final class DsProNative {
         return derived;
     }
 
+    static int pollNativeStatus() {
+        if (!loaded) {
+            return 0;
+        }
+        try {
+            return _nc(2);
+        } catch (Throwable ignored) {
+            return 0;
+        }
+    }
+
     static void eraseMemoryDexHeaders() {
         if (!loaded) {
             return;

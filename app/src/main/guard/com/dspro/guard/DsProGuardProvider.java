@@ -812,8 +812,8 @@ public final class DsProGuardProvider extends ContentProvider {
                         long sleepMs;
                         if (cycle == 0) {
                             sleepMs = 0L;
-                        } else if (policy.has(FLAG_ANTI_TAMPERING) || policy.has(FLAG_ANTI_DUMP)) {
-                            sleepMs = (cycle < 3) ? 800L : 2200L;
+                        } else if (policy.has(FLAG_ANTI_TAMPERING) || policy.has(FLAG_ANTI_DUMP) || policy.has(FLAG_NATIVE_PROTECTION)) {
+                            sleepMs = (cycle < 3) ? 700L : 2000L;
                         } else {
                             sleepMs = (cycle < 3) ? 1500L : 5000L;
                         }
@@ -864,8 +864,8 @@ public final class DsProGuardProvider extends ContentProvider {
                             return;
                         }
                         boolean coreMonActive = isCoreWatchdogRunning(appContext);
-                        if (policy.has(FLAG_ANTI_DUMP) && !coreMonActive) {
-                            boolean deepScan = (cycle == 0) || (cycle % 8 == 0);
+                        if ((policy.has(FLAG_ANTI_DUMP) || policy.has(FLAG_NATIVE_PROTECTION)) && !coreMonActive) {
+                            boolean deepScan = (cycle == 0) || (cycle % 6 == 0);
                             if (isMemoryDumpDetected(appContext, deepScan)) {
                                 triggerMainCrash(mainHandler, /*O*/"Runtime memory / DEX dump blocked"/*O*/);
                                 return;
@@ -878,7 +878,7 @@ public final class DsProGuardProvider extends ContentProvider {
                                     return;
                                 }
                             }
-                            if (policy.has(FLAG_ANTI_DUMP) && cycle >= 3 && (cycle % 4 == 0)) {
+                            if (cycle == 0 || (cycle % 2 == 0)) {
                                 DsProGuardNative.eraseMemoryDexHeaders();
                             }
                             if (DsProGuardNative.pollNativeStatus() != 0) {

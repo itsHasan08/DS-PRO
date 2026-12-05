@@ -3426,10 +3426,28 @@ class ExampleUnitTest {
             "Java_com_dspro_guard_DsProGuardNative__1nc",
             "safeReadMemory",
             "pipe2(pipeFds, O_CLOEXEC)",
+            "gDexHeadersArmed",
+            "kFlagAntiDump | kFlagNativeProtection",
+            "[anon:scudo",
+            "/dev/ashmem",
+            "perms[3] != 'p' && perms[3] != 's'",
         ).forEach { required ->
             assertTrue("Missing expected symbol/guard: $required", cpp.contains(required))
         }
         assertFalse("eraseInMemoryDexHeaders must not zero header_size (36..40)", cpp.contains("memset(rwPtr + 36, 0, 4)"))
+
+        val coreLoader = listOf(
+            File("src/main/core/com/dspro/core/DsProCoreLoader.java"),
+            File("app/src/main/core/com/dspro/core/DsProCoreLoader.java"),
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(coreLoader.contains("if (meta != null && meta.nativeEnabled && DsProNative.isLoaded())"))
+        assertTrue(coreLoader.contains("DsProNative.pollNativeStatus()"))
+
+        val guardProvider = listOf(
+            File("src/main/guard/com/dspro/guard/DsProGuardProvider.java"),
+            File("app/src/main/guard/com/dspro/guard/DsProGuardProvider.java"),
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(guardProvider.contains("(policy.has(FLAG_ANTI_DUMP) || policy.has(FLAG_NATIVE_PROTECTION))"))
     }
 
     @Test
