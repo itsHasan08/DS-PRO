@@ -1468,7 +1468,7 @@ final class DsProCoreLoader {
             }
             String abi = trimmed.substring(0, eq).trim();
             String expectedHex = trimmed.substring(eq + 1).trim();
-            String actualHex = toLowerHex(sha256ZipEntry(zip, "lib/" + abi + "/libdspro_native.so"));
+            String actualHex = toLowerHex(sha256ZipEntry(zip, "lib/" + abi + "/libdspro.so"));
             if (!expectedHex.equalsIgnoreCase(actualHex)) {
                 throw new SecurityException(/*O*/"Security check: Native shield tampered"/*O*/);
             }

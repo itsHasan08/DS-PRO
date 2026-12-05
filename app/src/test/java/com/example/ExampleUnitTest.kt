@@ -694,8 +694,8 @@ class ExampleUnitTest {
         assertTrue(allOn.requiresRuntimeGuard)
         assertTrue(allOn.requiresGuardDex)
         assertTrue(allOn.requiresCoreDexContainer)
-        assertFalse(ProtectionConfig(apkVerify = true).requiresRuntimeGuard)
-        assertFalse(ProtectionConfig(apkVerify = true).requiresGuardDex)
+        assertTrue(ProtectionConfig(apkVerify = true).requiresRuntimeGuard)
+        assertTrue(ProtectionConfig(apkVerify = true).requiresGuardDex)
         assertFalse(ProtectionConfig(assistEncrypt = true).requiresRuntimeGuard)
         assertTrue(ProtectionConfig(assistEncrypt = true).requiresGuardDex)
         assertTrue(ProtectionConfig(deviceCertificate = true).requiresRuntimeGuard)
@@ -932,10 +932,13 @@ class ExampleUnitTest {
                 assertFalse(rawText.contains("AndroidManifest.xml"))
 
                 val guardLines = decryptGuardPolicy(outZip, "com.demo.app")
-                // 1 + 16 + 32 + 64 + 256 + 1024 = 1393
-                assertEquals("1393", guardLines[0])
+                // 1 + 16 + 32 + 64 + 256 + 1024 + 4096 (FLAG_APK_VERIFY) = 5489
+                assertEquals("5489", guardLines[0])
                 assertEquals("com.dspro.core.DsProApplication", guardLines[1].trim())
                 assertEquals("7", guardLines[2])
+                assertEquals(7, stats.fullVerifyCount)
+                assertTrue(guardLines.any { it.startsWith("VERIFY:") && it.endsWith("|AndroidManifest.xml") })
+                assertTrue(guardLines.any { it.startsWith("VERIFY:") && it.endsWith("|resources.arsc") })
 
                 val patchedManifest = outZip.getInputStream(outZip.getEntry("AndroidManifest.xml")).readBytes()
                 val (appName, factoryName) = AxmlManifestPatcher.inspectCoreForTest(patchedManifest)
@@ -1563,7 +1566,7 @@ class ExampleUnitTest {
             ProtectionConfig(antiScreenshot = true) to Pair(true, true),
             ProtectionConfig(antiTampering = true) to Pair(true, true),
             ProtectionConfig(antiDump = true) to Pair(true, true),
-            ProtectionConfig(apkVerify = true) to Pair(false, false),
+            ProtectionConfig(apkVerify = true) to Pair(true, true),
             ProtectionConfig(deviceCertificate = true) to Pair(true, true),
             ProtectionConfig(assistEncrypt = true) to Pair(false, true),
         )
@@ -3080,11 +3083,26 @@ class ExampleUnitTest {
             val sha64 = MessageDigest.getInstance("SHA-256").digest(soArm64).joinToString("") { "%02x".format(it) }
             val sha32 = MessageDigest.getInstance("SHA-256").digest(soArm32).joinToString("") { "%02x".format(it) }
 
+            val abiManifestMap = linkedMapOf(
+                "arm64-v8a" to NativePackRepository.ManifestAbiEntry(
+                    file = "lib/arm64-v8a/libdspro.so",
+                    size = soArm64.size.toLong(),
+                    sha256 = sha64,
+                ),
+                "armeabi-v7a" to NativePackRepository.ManifestAbiEntry(
+                    file = "lib/armeabi-v7a/libdspro.so",
+                    size = soArm32.size.toLong(),
+                    sha256 = sha32,
+                ),
+            )
+            val sigHex = NativePackRepository.computeManifestSignatureHex(abiManifestMap)
             val manifestJson = """
                 {
+                  "engine": "${NativePackRepository.NATIVE_ENGINE_MARKER}",
+                  "sig": "$sigHex",
                   "abis": {
-                    "arm64-v8a": { "sha256": "$sha64", "size": ${soArm64.size} },
-                    "armeabi-v7a": { "sha256": "$sha32", "size": ${soArm32.size} }
+                    "arm64-v8a": { "file": "lib/arm64-v8a/libdspro.so", "sha256": "$sha64", "size": ${soArm64.size} },
+                    "armeabi-v7a": { "file": "lib/armeabi-v7a/libdspro.so", "sha256": "$sha32", "size": ${soArm32.size} }
                   }
                 }
             """.trimIndent()
@@ -3094,10 +3112,10 @@ class ExampleUnitTest {
                 zip.putNextEntry(ZipEntry("manifest.json"))
                 zip.write(manifestJson.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
-                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdspro_native.so"))
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdspro.so"))
                 zip.write(soArm64)
                 zip.closeEntry()
-                zip.putNextEntry(ZipEntry("lib/armeabi-v7a/libdspro_native.so"))
+                zip.putNextEntry(ZipEntry("lib/armeabi-v7a/libdspro.so"))
                 zip.write(soArm32)
                 zip.closeEntry()
             }
@@ -3118,13 +3136,13 @@ class ExampleUnitTest {
             assertArrayEquals(soArm32, loaded["armeabi-v7a"])
 
             // Single .so import merges new ABI alongside existing ABIs
-            val soX64File = File(tempDir, "libdspro_native_x64.so").apply {
+            val soX64File = File(tempDir, "libdspro_x64.so").apply {
                 writeBytes(buildSyntheticNativeSo(62, seedByte = 0x43))
             }
             val merged = NativePackRepository.installFromFile(
                 packDir = packDir,
                 sourceFile = soX64File,
-                sourceLabel = "libdspro_native_x64.so",
+                sourceLabel = "libdspro_x64.so",
             )
             assertEquals(listOf("arm64-v8a", "armeabi-v7a", "x86_64"), merged.abis)
 
@@ -3137,6 +3155,64 @@ class ExampleUnitTest {
                         sourceLabel = "bad_sha",
                         expectedSha256 = "0".repeat(64),
                     )
+                }.isFailure,
+            )
+
+            // Reject unsigned manifest (missing sig)
+            val unsignedZip = File(tempDir, "unsigned.zip")
+            ZipOutputStream(FileOutputStream(unsignedZip)).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write("""{"engine":"${NativePackRepository.NATIVE_ENGINE_MARKER}","abis":{"arm64-v8a":{"file":"lib/arm64-v8a/libdspro.so","sha256":"$sha64","size":${soArm64.size}}}}""".toByteArray())
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdspro.so"))
+                zip.write(soArm64)
+                zip.closeEntry()
+            }
+            assertTrue(
+                runCatching {
+                    NativePackRepository.installFromFile(File(tempDir, "unsigned_pack"), unsignedZip, "unsigned.zip")
+                }.isFailure,
+            )
+
+            // Reject tampered .so inside signed C+ZIP
+            val tamperedSoZip = File(tempDir, "tampered_so.zip")
+            val alteredArm64 = soArm64.copyOf().apply { this[size - 1] = (this[size - 1].toInt() xor 0x55).toByte() }
+            ZipOutputStream(FileOutputStream(tamperedSoZip)).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write(manifestJson.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdspro.so"))
+                zip.write(alteredArm64)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/armeabi-v7a/libdspro.so"))
+                zip.write(soArm32)
+                zip.closeEntry()
+            }
+            assertTrue(
+                runCatching {
+                    NativePackRepository.installFromFile(File(tempDir, "tampered_so_pack"), tamperedSoZip, "tampered_so.zip")
+                }.isFailure,
+            )
+
+            // Reject extra unexpected file inside C+ZIP
+            val extraFileZip = File(tempDir, "extra_file.zip")
+            ZipOutputStream(FileOutputStream(extraFileZip)).use { zip ->
+                zip.putNextEntry(ZipEntry("manifest.json"))
+                zip.write(manifestJson.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libdspro.so"))
+                zip.write(soArm64)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/armeabi-v7a/libdspro.so"))
+                zip.write(soArm32)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("extra.txt"))
+                zip.write("tamper".toByteArray())
+                zip.closeEntry()
+            }
+            assertTrue(
+                runCatching {
+                    NativePackRepository.installFromFile(File(tempDir, "extra_pack"), extraFileZip, "extra_file.zip")
                 }.isFailure,
             )
 
@@ -3155,7 +3231,7 @@ class ExampleUnitTest {
             // Reject Zip-Slip path traversal
             val slipZip = File(tempDir, "slip.zip")
             ZipOutputStream(FileOutputStream(slipZip)).use { zip ->
-                zip.putNextEntry(ZipEntry("../../lib/arm64-v8a/libdspro_native.so"))
+                zip.putNextEntry(ZipEntry("../../lib/arm64-v8a/libdspro.so"))
                 zip.write(soArm64)
                 zip.closeEntry()
             }
@@ -3299,8 +3375,8 @@ class ExampleUnitTest {
             )
             assertEquals(listOf("arm64-v8a"), arm64Stats.injectedNativeAbis)
             ZipFile(arm64Out).use { outZip ->
-                assertNotNull(outZip.getEntry("lib/arm64-v8a/libdspro_native.so"))
-                assertNull(outZip.getEntry("lib/armeabi-v7a/libdspro_native.so"))
+                assertNotNull(outZip.getEntry("lib/arm64-v8a/libdspro.so"))
+                assertNull(outZip.getEntry("lib/armeabi-v7a/libdspro.so"))
             }
 
             // 3. Reject if target APK requires armeabi-v7a too, but pack only has arm64-v8a
@@ -3454,6 +3530,94 @@ class ExampleUnitTest {
             File("app/src/main/guard/com/dspro/guard/DsProGuardProvider.java"),
         ).first { it.isFile }.readText(Charsets.UTF_8)
         assertTrue(guardProvider.contains("(policy.has(FLAG_ANTI_DUMP) || policy.has(FLAG_NATIVE_PROTECTION))"))
+        assertTrue(guardProvider.contains("FLAG_APK_VERIFY = 1 << 12"))
+        assertTrue(guardProvider.contains("verifyFullApkIntegrity"))
+        assertTrue(guardProvider.contains("MODIFICATION DETECTED"))
+        assertFalse(guardProvider.contains("libdspro_native.so"))
+    }
+
+    @Test
+    fun `apk verify seals every non-meta-inf entry including logos icons assets dex and manifest`() {
+        val tempDir = Files.createTempDirectory("dspro_apk_verify_test").toFile()
+        try {
+            val inputApk = File(tempDir, "verify_target.apk")
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.verify.target", debuggable = false, allowBackup = true)
+            val appDex = buildSyntheticDex(withDebugInfo = false)
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val logoBytes = ByteArray(128) { (it * 3 + 1).toByte() }
+            val iconBytes = ByteArray(96) { (it * 7 + 5).toByte() }
+            val arscBytes = ByteArray(64) { 0x33 }
+            val assetBytes = """{"title":"DS PRO"}""".toByteArray(Charsets.UTF_8)
+            val soBytes = ByteArray(64) { 0x55 }
+
+            ZipOutputStream(FileOutputStream(inputApk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("resources.arsc"))
+                zip.write(arscBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("res/drawable/logo.png"))
+                zip.write(logoBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("res/mipmap-xxxhdpi/ic_launcher.png"))
+                zip.write(iconBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/config.json"))
+                zip.write(assetBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("lib/arm64-v8a/libapp.so"))
+                zip.write(soBytes)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("META-INF/CERT.RSA"))
+                zip.write(byteArrayOf(1, 2, 3))
+                zip.closeEntry()
+            }
+
+            val outputApk = File(tempDir, "verify_out.apk")
+            val stats = ApkProtectionProcessor.transformApkArchive(
+                inputFile = inputApk,
+                outputFile = outputApk,
+                analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.verify.target"),
+                config = ProtectionConfig(apkVerify = true),
+                guardDexBytes = guardDex,
+            )
+            assertTrue(stats.fullVerifyCount >= 8)
+            assertTrue(ApkProtectionProcessor.verifyOutputApk(outputApk).first)
+
+            ZipFile(outputApk).use { outZip ->
+                val guardLines = decryptGuardPolicy(outZip, "com.verify.target")
+                val guardFlags = guardLines[0].trim().toInt()
+                assertTrue((guardFlags and (1 shl 12)) != 0)
+
+                val verifiedMap = guardLines
+                    .filter { it.startsWith("VERIFY:") }
+                    .associate { line ->
+                        val body = line.removePrefix("VERIFY:")
+                        val sep = body.indexOf('|')
+                        body.substring(sep + 1) to body.substring(0, sep)
+                    }
+
+                val expectedEntries = outZip.entries().asSequence()
+                    .filter { !it.isDirectory }
+                    .map { it.name }
+                    .filter { it != ApkProtectionProcessor.GUARD_POLICY_ASSET && !it.startsWith("META-INF/") }
+                    .toSet()
+
+                assertEquals(expectedEntries, verifiedMap.keys)
+                for (name in expectedEntries) {
+                    val actualHex = MessageDigest.getInstance("SHA-256")
+                        .digest(outZip.getInputStream(outZip.getEntry(name)).use { it.readBytes() })
+                        .joinToString("") { "%02x".format(it) }
+                    assertEquals("Mismatch for $name", actualHex, verifiedMap[name])
+                }
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -3473,6 +3637,17 @@ class ExampleUnitTest {
         assertFalse(mainScreen.contains("NativeEngineSectionCard"))
         assertFalse(mainScreen.contains("NativePackDownloadDialog"))
         assertFalse(mainScreen.contains("Native C++ Shield"))
+        assertFalse(mainScreen.contains("libdspro_native.so"))
+        assertFalse(mainScreen.contains("prctl("))
+        val cGuardIdx = mainScreen.indexOf("ToggleDescriptor(INFO_NATIVE_SHIELD")
+        val stringIdx = mainScreen.indexOf("ToggleDescriptor(INFO_STRING_ENCRYPTION")
+        assertTrue(cGuardIdx > 0 && stringIdx > cGuardIdx)
+
+        val viewModel = listOf(
+            File("src/main/java/com/example/ui/viewmodel/MainViewModel.kt"),
+            File("app/src/main/java/com/example/ui/viewmodel/MainViewModel.kt"),
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(viewModel.contains(""""Install Successful""""))
 
         val topBar = listOf(
             File("src/main/java/com/example/ui/components/DsProComponents.kt"),

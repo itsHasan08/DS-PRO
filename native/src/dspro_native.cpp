@@ -696,7 +696,7 @@ jint nativeArmAndCheck(JNIEnv* env, jclass, jint flags, jstring, jint op) {
 
 // Deterministic 32-byte native key derivation mixer.
 // Identical ARX Feistel formula is paired inside ApkProtectionProcessor.nativeDeriveMix,
-// so protected apps cannot decrypt DEX/Guard vaults without a clean, un-tampered libdspro_native.so.
+// so protected apps cannot decrypt DEX/Guard vaults without a clean, un-tampered libdspro.so.
 jbyteArray nativeMixKey(JNIEnv* env, jclass, jbyteArray challengeArr, jbyteArray mixArr, jint domain) {
     if (!challengeArr || !mixArr) return nullptr;
     jsize cLen = env->GetArrayLength(challengeArr);

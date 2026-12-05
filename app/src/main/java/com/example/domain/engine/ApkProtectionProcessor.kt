@@ -39,6 +39,7 @@ data class ArchiveTransformStats(
     val injectedGuardDexName: String?,
     val dexDebugItemsCleared: Int,
     val integrityCount: Int,
+    val fullVerifyCount: Int = 0,
     val playQueriesInjected: Boolean = false,
     val captureQueriesInjected: Boolean = false,
     val protectionIdentifierEmbedded: Boolean = false,
@@ -210,7 +211,7 @@ class ApkProtectionProcessor(
                 id = "native_pack",
                 title = "C+ Guard",
                 status = StepStatus.SUCCESS,
-                detail = "Injected libdspro_native.so (${stats.injectedNativeAbis.joinToString(", ")}) + native key binding",
+                detail = "Injected libdspro.so (${stats.injectedNativeAbis.joinToString(", ")}) + native key binding",
             )
         }
 
@@ -222,6 +223,7 @@ class ApkProtectionProcessor(
                 if (config.antiScreenshot) add("Screen Guard")
                 if (config.antiTampering) add("Modified Guard(${stats.integrityCount})")
                 if (config.antiDump) add("Anti Dump")
+                if (config.apkVerify) add("APK Verify(${stats.fullVerifyCount})")
                 if (config.nativeProtection) add("C+ Guard")
             }
             steps += ProtectionStepResult(
@@ -237,7 +239,7 @@ class ApkProtectionProcessor(
                 id = "apk_verify",
                 title = "APK Verify",
                 status = StepStatus.SUCCESS,
-                detail = "APK Verify enabled (awaiting custom verification rules).",
+                detail = "Sealed full APK verification across ${stats.fullVerifyCount} archive entries.",
             )
         }
 
@@ -569,6 +571,7 @@ class ApkProtectionProcessor(
             }
 
             val integrityLines = mutableListOf<String>()
+            val fullVerifyLines = mutableListOf<String>()
             var dexDebugItemsCleared = 0
             var encryptedStringsCount = 0
             var encryptedResourceCount = 0
@@ -710,6 +713,7 @@ class ApkProtectionProcessor(
 
                         if (name == "resources.arsc") {
                             val trackIntegrity = config.antiTampering && isIntegrityTrackedEntry(name)
+                            val trackFullVerify = config.apkVerify && isFullVerifyEntry(name, guardAssetName)
                             if (entry.method == ZipEntry.STORED && entry.size >= 0 && entry.crc >= 0) {
                                 val digest = streamStoredZipEntry(
                                     countingOut = countingOut,
@@ -721,16 +725,19 @@ class ApkProtectionProcessor(
                                     zipIn = zipIn,
                                     entry = entry,
                                     copyBuf = copyBuf,
-                                    computeSha256 = trackIntegrity,
+                                    computeSha256 = trackIntegrity || trackFullVerify,
                                 )
                                 if (digest != null) {
-                                    integrityLines += "$digest|$name"
+                                    if (trackIntegrity) integrityLines += "$digest|$name"
+                                    if (trackFullVerify) fullVerifyLines += "$digest|$name"
                                 }
                             } else {
                                 val rawArscBytes = zipIn.getInputStream(entry).use { it.readBytes() }
                                 if (writeZipBytes(countingOut, zipOut, written, name, rawArscBytes, keepStored = true)) {
-                                    if (trackIntegrity) {
-                                        integrityLines += "${sha256Hex(rawArscBytes)}|$name"
+                                    val digest = if (trackIntegrity || trackFullVerify) sha256Hex(rawArscBytes) else null
+                                    if (digest != null) {
+                                        if (trackIntegrity) integrityLines += "$digest|$name"
+                                        if (trackFullVerify) fullVerifyLines += "$digest|$name"
                                     }
                                 }
                             }
@@ -755,6 +762,7 @@ class ApkProtectionProcessor(
                         val shouldPreserveStored = entry.method == ZipEntry.STORED ||
                             name.endsWith(".so")
                         val trackIntegrity = config.antiTampering && isIntegrityTrackedEntry(name)
+                        val trackFullVerify = config.apkVerify && isFullVerifyEntry(name, guardAssetName)
                         if (shouldPreserveStored && entry.size >= 0 && entry.crc >= 0) {
                             val digest = streamStoredZipEntry(
                                 countingOut = countingOut,
@@ -766,16 +774,19 @@ class ApkProtectionProcessor(
                                 zipIn = zipIn,
                                 entry = entry,
                                 copyBuf = copyBuf,
-                                computeSha256 = trackIntegrity,
+                                computeSha256 = trackIntegrity || trackFullVerify,
                             )
                             if (digest != null) {
-                                integrityLines += "$digest|$name"
+                                if (trackIntegrity) integrityLines += "$digest|$name"
+                                if (trackFullVerify) fullVerifyLines += "$digest|$name"
                             }
                         } else if (shouldPreserveStored) {
                             val rawBytes = zipIn.getInputStream(entry).use { it.readBytes() }
                             if (writeZipBytes(countingOut, zipOut, written, name, rawBytes, keepStored = true)) {
-                                if (trackIntegrity) {
-                                    integrityLines += "${sha256Hex(rawBytes)}|$name"
+                                val digest = if (trackIntegrity || trackFullVerify) sha256Hex(rawBytes) else null
+                                if (digest != null) {
+                                    if (trackIntegrity) integrityLines += "$digest|$name"
+                                    if (trackFullVerify) fullVerifyLines += "$digest|$name"
                                 }
                             }
                         } else {
@@ -786,10 +797,11 @@ class ApkProtectionProcessor(
                                 zipIn = zipIn,
                                 entry = entry,
                                 copyBuf = copyBuf,
-                                computeSha256 = trackIntegrity,
+                                computeSha256 = trackIntegrity || trackFullVerify,
                             )
                             if (digest != null) {
-                                integrityLines += "$digest|$name"
+                                if (trackIntegrity) integrityLines += "$digest|$name"
+                                if (trackFullVerify) fullVerifyLines += "$digest|$name"
                             }
                         }
                     }
@@ -821,6 +833,9 @@ class ApkProtectionProcessor(
                                 nativeSoDigestPairs += "$abi=$hex"
                                 if (config.antiTampering) {
                                     integrityLines += "$hex|$entryName"
+                                }
+                                if (config.apkVerify && isFullVerifyEntry(entryName, guardAssetName)) {
+                                    fullVerifyLines += "$hex|$entryName"
                                 }
                             }
                         }
@@ -884,8 +899,12 @@ class ApkProtectionProcessor(
 
                     val manifestSha256 = MessageDigest.getInstance("SHA-256").digest(finalManifest)
                     if (writeZipBytes(countingOut, zipOut, written, "AndroidManifest.xml", finalManifest)) {
+                        val manifestHex = toLowerHex(manifestSha256)
                         if (config.antiTampering) {
-                            integrityLines += "${toLowerHex(manifestSha256)}|AndroidManifest.xml"
+                            integrityLines += "$manifestHex|AndroidManifest.xml"
+                        }
+                        if (config.apkVerify) {
+                            fullVerifyLines += "$manifestHex|AndroidManifest.xml"
                         }
                     }
 
@@ -994,8 +1013,10 @@ class ApkProtectionProcessor(
                             assetEntries = encryptedResourceAssets,
                         )
                         if (writeZipBytes(countingOut, zipOut, written, resAssetName, resVaultBytes, keepStored = true)) {
-                            if (config.antiTampering) {
-                                integrityLines += "${sha256Hex(resVaultBytes)}|$resAssetName"
+                            if (config.antiTampering || config.apkVerify) {
+                                val resHex = sha256Hex(resVaultBytes)
+                                if (config.antiTampering) integrityLines += "$resHex|$resAssetName"
+                                if (config.apkVerify) fullVerifyLines += "$resHex|$resAssetName"
                             }
                         }
                     }
@@ -1041,14 +1062,18 @@ class ApkProtectionProcessor(
                         )
                         encryptedStringsCount = encStringsTotal
                         if (writeZipBytes(countingOut, zipOut, written, coreAssetName, coreContainerBytes, keepStored = true)) {
-                            if (config.antiTampering) {
-                                integrityLines += "${sha256Hex(coreContainerBytes)}|$coreAssetName"
+                            if (config.antiTampering || config.apkVerify) {
+                                val coreBinHex = sha256Hex(coreContainerBytes)
+                                if (config.antiTampering) integrityLines += "$coreBinHex|$coreAssetName"
+                                if (config.apkVerify) fullVerifyLines += "$coreBinHex|$coreAssetName"
                             }
                         }
 
                         if (writeZipBytes(countingOut, zipOut, written, "classes.dex", workingCoreDex)) {
-                            if (config.antiTampering) {
-                                integrityLines += "${sha256Hex(workingCoreDex)}|classes.dex"
+                            if (config.antiTampering || config.apkVerify) {
+                                val coreDexHex = sha256Hex(workingCoreDex)
+                                if (config.antiTampering) integrityLines += "$coreDexHex|classes.dex"
+                                if (config.apkVerify) fullVerifyLines += "$coreDexHex|classes.dex"
                             }
                         }
 
@@ -1056,8 +1081,10 @@ class ApkProtectionProcessor(
                             val guardDexName = "classes2.dex"
                             injectedGuardDexName = guardDexName
                             if (writeZipBytes(countingOut, zipOut, written, guardDexName, workingGuardDex)) {
-                                if (config.antiTampering) {
-                                    integrityLines += "${sha256Hex(workingGuardDex)}|$guardDexName"
+                                if (config.antiTampering || config.apkVerify) {
+                                    val guardDexHex = sha256Hex(workingGuardDex)
+                                    if (config.antiTampering) integrityLines += "$guardDexHex|$guardDexName"
+                                    if (config.apkVerify) fullVerifyLines += "$guardDexHex|$guardDexName"
                                 }
                             }
                         }
@@ -1089,8 +1116,10 @@ class ApkProtectionProcessor(
                         sortedOriginalDex.forEach { (dexName, dexBytes) ->
                             maxDexIndex = maxOf(maxDexIndex, parseDexIndex(dexName))
                             if (writeZipBytes(countingOut, zipOut, written, dexName, dexBytes)) {
-                                if (config.antiTampering) {
-                                    integrityLines += "${sha256Hex(dexBytes)}|$dexName"
+                                if (config.antiTampering || config.apkVerify) {
+                                    val dexHex = sha256Hex(dexBytes)
+                                    if (config.antiTampering) integrityLines += "$dexHex|$dexName"
+                                    if (config.apkVerify) fullVerifyLines += "$dexHex|$dexName"
                                 }
                             }
                         }
@@ -1099,8 +1128,10 @@ class ApkProtectionProcessor(
                             val guardDexName = "classes$nextIdx.dex"
                             injectedGuardDexName = guardDexName
                             if (writeZipBytes(countingOut, zipOut, written, guardDexName, workingGuardDex)) {
-                                if (config.antiTampering) {
-                                    integrityLines += "${sha256Hex(workingGuardDex)}|$guardDexName"
+                                if (config.antiTampering || config.apkVerify) {
+                                    val guardDexHex = sha256Hex(workingGuardDex)
+                                    if (config.antiTampering) integrityLines += "$guardDexHex|$guardDexName"
+                                    if (config.apkVerify) fullVerifyLines += "$guardDexHex|$guardDexName"
                                 }
                             }
                         }
@@ -1113,7 +1144,11 @@ class ApkProtectionProcessor(
                         entryBound
                     if (!dexModified && deferredDexoptProfiles.isNotEmpty()) {
                         for ((profName, profBytes) in deferredDexoptProfiles) {
-                            writeZipBytes(countingOut, zipOut, written, profName, profBytes, keepStored = true)
+                            if (writeZipBytes(countingOut, zipOut, written, profName, profBytes, keepStored = true)) {
+                                if (config.apkVerify && isFullVerifyEntry(profName, guardAssetName)) {
+                                    fullVerifyLines += "${sha256Hex(profBytes)}|$profName"
+                                }
+                            }
                         }
                     }
 
@@ -1146,8 +1181,10 @@ class ApkProtectionProcessor(
                         }
                         writtenPreservedResBytes = outResBytes
                         if (writeZipBytes(countingOut, zipOut, written, resAssetName, outResBytes, keepStored = true)) {
-                            if (config.antiTampering) {
-                                integrityLines += "${sha256Hex(outResBytes)}|$resAssetName"
+                            if (config.antiTampering || config.apkVerify) {
+                                val resHex = sha256Hex(outResBytes)
+                                if (config.antiTampering) integrityLines += "$resHex|$resAssetName"
+                                if (config.apkVerify) fullVerifyLines += "$resHex|$resAssetName"
                             }
                         }
                     }
@@ -1163,6 +1200,7 @@ class ApkProtectionProcessor(
                             mixSeed = activeMixSeed,
                             manifestSha256 = manifestSha256,
                             integrityEntries = integrityLines,
+                            fullVerifyEntries = fullVerifyLines,
                             coreLoaderClass = if (config.requiresCoreDexContainer) CORE_LOADER_CLASS else "NONE",
                             nativeSoDigests = nativeSoDigestsSpec,
                         )
@@ -1217,6 +1255,7 @@ class ApkProtectionProcessor(
                 injectedGuardDexName = injectedGuardDexName,
                 dexDebugItemsCleared = dexDebugItemsCleared,
                 integrityCount = integrityLines.size,
+                fullVerifyCount = if (config.apkVerify) fullVerifyLines.size else 0,
                 playQueriesInjected = playQueriesInjected,
                 captureQueriesInjected = captureQueriesInjected,
                 protectionIdentifierEmbedded = protectionIdentifierEmbedded,
@@ -1595,6 +1634,7 @@ class ApkProtectionProcessor(
             mixSeed: ByteArray,
             manifestSha256: ByteArray,
             integrityEntries: List<String>,
+            fullVerifyEntries: List<String> = emptyList(),
             coreLoaderClass: String = "NONE",
             nativeSoDigests: String = "",
         ): ByteArray {
@@ -1606,6 +1646,7 @@ class ApkProtectionProcessor(
             if (config.antiDump) flags = flags or (1 shl 8)
             if (config.deviceCertificate) flags = flags or (1 shl 10)
             if (config.nativeProtection) flags = flags or (1 shl 11)
+            if (config.apkVerify) flags = flags or (1 shl 12)
 
             val entries = if (config.antiTampering) integrityEntries else emptyList()
             val plain = buildString {
@@ -1615,6 +1656,9 @@ class ApkProtectionProcessor(
                 entries.forEach { appendLine(it) }
                 if (config.nativeProtection && nativeSoDigests.isNotBlank()) {
                     appendLine("NATIVE:$nativeSoDigests")
+                }
+                if (config.apkVerify) {
+                    fullVerifyEntries.forEach { appendLine("VERIFY:$it") }
                 }
             }.toByteArray(Charsets.UTF_8)
 
@@ -1840,19 +1884,22 @@ class ApkProtectionProcessor(
             val dexByName = updatedDexEntries.toMap()
             for (i in lines.indices) {
                 val line = lines[i]
-                if (line.endsWith("|AndroidManifest.xml")) {
-                    lines[i] = "$manifestHex|AndroidManifest.xml"
-                } else if (resHex != null && line.endsWith("|$resAssetName")) {
-                    lines[i] = "$resHex|$resAssetName"
+                val hasVerifyPrefix = line.startsWith("VERIFY:")
+                val body = if (hasVerifyPrefix) line.removePrefix("VERIFY:") else line
+                val prefix = if (hasVerifyPrefix) "VERIFY:" else ""
+                if (body.endsWith("|AndroidManifest.xml")) {
+                    lines[i] = "$prefix$manifestHex|AndroidManifest.xml"
+                } else if (resHex != null && body.endsWith("|$resAssetName")) {
+                    lines[i] = "$prefix$resHex|$resAssetName"
                 } else if (dexByName.isNotEmpty()) {
-                    val lastPipe = line.lastIndexOf('|')
+                    val lastPipe = body.lastIndexOf('|')
                     if (lastPipe > 0) {
-                        val entryName = line.substring(lastPipe + 1)
+                        val entryName = body.substring(lastPipe + 1)
                         val updatedDex = dexByName[entryName]
                         if (updatedDex != null) {
-                            val parts = line.split('|')
+                            val parts = body.split('|')
                             if (parts.size == 2) {
-                                lines[i] = "${sha256Hex(updatedDex)}|$entryName"
+                                lines[i] = "$prefix${sha256Hex(updatedDex)}|$entryName"
                             }
                         }
                     }
@@ -2066,6 +2113,12 @@ class ApkProtectionProcessor(
                 name == "resources.arsc" ||
                 isClassesDex(name) ||
                 (name.startsWith("lib/") && name.endsWith(".so"))
+        }
+
+        private fun isFullVerifyEntry(name: String, guardAssetName: String): Boolean {
+            if (name == guardAssetName) return false
+            if (name.startsWith("META-INF/")) return false
+            return true
         }
 
         private val HEX_CHARS = "0123456789abcdef".toCharArray()

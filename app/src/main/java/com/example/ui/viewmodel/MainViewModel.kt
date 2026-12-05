@@ -167,7 +167,7 @@ class MainViewModel(
                             isImportingNativePack = false,
                             nativePackStatus = status,
                             nativePackError = null,
-                            toastEvent = nextToast("C+ Guard pack installed (${status.abis.joinToString(", ")})"),
+                            toastEvent = nextToast("Install Successful"),
                         )
                     }
                 }

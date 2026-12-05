@@ -115,6 +115,7 @@ public final class DsProGuardProvider extends ContentProvider {
     private static final int FLAG_ANTI_DUMP = 1 << 8;
     private static final int FLAG_DEVICE_CERTIFICATE = 1 << 10;
     private static final int FLAG_NATIVE_PROTECTION = 1 << 11;
+    private static final int FLAG_APK_VERIFY = 1 << 12;
 
     private static final String POLICY_ASSET = /*O*/"dspro_guard.bin"/*O*/;
     private static final String RESOURCE_VAULT_FILE = /*O*/"dspro_res.bin"/*O*/;
@@ -273,15 +274,18 @@ public final class DsProGuardProvider extends ContentProvider {
         final int flags;
         final List<String> integrityEntries;
         final String nativeDigestsSpec;
+        final List<String> verifyEntries;
 
         GuardPolicy(
             int flags,
             List<String> integrityEntries,
-            String nativeDigestsSpec
+            String nativeDigestsSpec,
+            List<String> verifyEntries
         ) {
             this.flags = flags;
             this.integrityEntries = integrityEntries;
             this.nativeDigestsSpec = nativeDigestsSpec != null ? nativeDigestsSpec : "";
+            this.verifyEntries = verifyEntries != null ? verifyEntries : Collections.<String>emptyList();
         }
 
         boolean has(int flag) {
@@ -494,7 +498,8 @@ public final class DsProGuardProvider extends ContentProvider {
             );
         }
 
-        if (policy != null && (detectRoot || antiDump || detectDebugger || antiTampering || deviceCertificate || policy.has(FLAG_NATIVE_PROTECTION))) {
+        final boolean apkVerify = policy != null && policy.has(FLAG_APK_VERIFY);
+        if (policy != null && (detectRoot || antiDump || detectDebugger || antiTampering || deviceCertificate || apkVerify || policy.has(FLAG_NATIVE_PROTECTION))) {
             startLiveWatchdog(appCtx != null ? appCtx : context, policy);
         }
     }
@@ -807,12 +812,13 @@ public final class DsProGuardProvider extends ContentProvider {
                 int cycle = 0;
                 boolean attestedOnce = false;
                 boolean fullIntegrityChecked = false;
+                boolean fullApkVerifiedOnce = false;
                 while (true) {
                     try {
                         long sleepMs;
                         if (cycle == 0) {
                             sleepMs = 0L;
-                        } else if (policy.has(FLAG_ANTI_TAMPERING) || policy.has(FLAG_ANTI_DUMP) || policy.has(FLAG_NATIVE_PROTECTION)) {
+                        } else if (policy.has(FLAG_ANTI_TAMPERING) || policy.has(FLAG_ANTI_DUMP) || policy.has(FLAG_NATIVE_PROTECTION) || policy.has(FLAG_APK_VERIFY)) {
                             sleepMs = (cycle < 3) ? 700L : 2000L;
                         } else {
                             sleepMs = (cycle < 3) ? 1500L : 5000L;
@@ -827,6 +833,15 @@ public final class DsProGuardProvider extends ContentProvider {
                         if (policy.has(FLAG_DETECT_ROOT) && (cycle == 0 || (cycle % 20 == 0)) && isDeviceRooted()) {
                             triggerMainCrash(mainHandler, /*O*/"Root detected"/*O*/);
                             return;
+                        }
+                        if (policy.has(FLAG_APK_VERIFY)) {
+                            if (!fullApkVerifiedOnce || (cycle % 20 == 0)) {
+                                fullApkVerifiedOnce = true;
+                                if (!verifyFullApkIntegrity(appContext, policy.verifyEntries)) {
+                                    crashModificationDetected(appContext, mainHandler);
+                                    return;
+                                }
+                            }
                         }
                         if (policy.has(FLAG_ANTI_TAMPERING)) {
                             ensureCaptureNetworkGuardIntact(appContext);
@@ -1043,8 +1058,7 @@ public final class DsProGuardProvider extends ContentProvider {
         }
 
         if (blob.length <= 28) {
-            crashWithReason(/*O*/"Security policy tampered"/*O*/);
-            return null;
+            throw new SecurityException(/*O*/"MODIFICATION DETECTED"/*O*/);
         }
 
         try {
@@ -1093,8 +1107,7 @@ public final class DsProGuardProvider extends ContentProvider {
             String text = new String(plain, StandardCharsets.UTF_8);
             String[] lines = text.split("\n", -1);
             if (lines.length < 3) {
-                crashWithReason(/*O*/"Security policy tampered"/*O*/);
-                return null;
+                throw new SecurityException(/*O*/"MODIFICATION DETECTED"/*O*/);
             }
             int flags = Integer.parseInt(lines[0].trim());
             String coreClassHeader = lines[1].trim();
@@ -1111,23 +1124,28 @@ public final class DsProGuardProvider extends ContentProvider {
             }
             int extraStartIdx = 3 + Math.max(0, integrityCount);
             String nativeDigestsSpec = "";
+            List<String> verifyEntries = new ArrayList<>();
             for (int idx = extraStartIdx; idx < lines.length; idx++) {
                 String row = lines[idx].trim();
                 if (row.startsWith(/*O*/"NATIVE:"/*O*/)) {
                     nativeDigestsSpec = row.substring(7).trim();
-                    break;
+                } else if (row.startsWith(/*O*/"VERIFY:"/*O*/)) {
+                    String verifyRow = row.substring(7).trim();
+                    if (!verifyRow.isEmpty()) {
+                        verifyEntries.add(verifyRow);
+                    }
                 }
             }
             return new GuardPolicy(
                 flags,
                 Collections.unmodifiableList(integrityEntries),
-                nativeDigestsSpec
+                nativeDigestsSpec,
+                Collections.unmodifiableList(verifyEntries)
             );
         } catch (SecurityException se) {
             throw se;
         } catch (Throwable t) {
-            crashWithReason(/*O*/"Security policy tampered"/*O*/);
-            return null;
+            throw new SecurityException(/*O*/"MODIFICATION DETECTED"/*O*/);
         } finally {
             wipe(blob);
             wipe(salt);
@@ -2167,7 +2185,7 @@ public final class DsProGuardProvider extends ContentProvider {
                 }
                 String abi = trimmed.substring(0, eq).trim();
                 String expectedHex = trimmed.substring(eq + 1).trim();
-                ZipEntry entry = apkZip.getEntry("lib/" + abi + "/libdspro_native.so");
+                ZipEntry entry = apkZip.getEntry("lib/" + abi + "/libdspro.so");
                 if (entry == null) {
                     return false;
                 }
@@ -2181,6 +2199,100 @@ public final class DsProGuardProvider extends ContentProvider {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    private static boolean isExcludedFromFullVerify(String name) {
+        if (name == null) {
+            return true;
+        }
+        return /*O*/"assets/dspro_guard.bin"/*O*/.equals(name) || name.startsWith(/*O*/"META-INF/"/*O*/);
+    }
+
+    private static boolean verifyFullApkIntegrity(Context context, List<String> entries) {
+        if (context == null || entries == null || entries.isEmpty()) {
+            return false;
+        }
+        try {
+            HashMap<String, String> expectedMap = new HashMap<>(entries.size() * 2);
+            for (String row : entries) {
+                int sep = row.indexOf('|');
+                if (sep <= 0) {
+                    return false;
+                }
+                String expectedHex = row.substring(0, sep).trim().toLowerCase(Locale.US);
+                String entryName = row.substring(sep + 1).trim();
+                if (expectedHex.length() != 64 || entryName.isEmpty()) {
+                    return false;
+                }
+                if (expectedMap.put(entryName, expectedHex) != null) {
+                    return false;
+                }
+            }
+            try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
+                Enumeration<? extends ZipEntry> zipEntries = apkZip.entries();
+                while (zipEntries.hasMoreElements()) {
+                    ZipEntry entry = zipEntries.nextElement();
+                    if (entry.isDirectory()) {
+                        continue;
+                    }
+                    String zName = entry.getName();
+                    if (isExcludedFromFullVerify(zName)) {
+                        continue;
+                    }
+                    String expectedHex = expectedMap.remove(zName);
+                    if (expectedHex == null) {
+                        return false;
+                    }
+                    String actualHex = sha256Entry(apkZip, entry);
+                    if (!expectedHex.equalsIgnoreCase(actualHex)) {
+                        return false;
+                    }
+                }
+                return expectedMap.isEmpty();
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static void crashModificationDetected(final Context context, final Handler mainHandler) {
+        final String msg = /*O*/"MODIFICATION DETECTED"/*O*/;
+        Log.e(TAG, msg);
+        final Context appOrCtx = (context != null && context.getApplicationContext() != null)
+            ? context.getApplicationContext()
+            : context;
+        if (mainHandler != null) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (appOrCtx != null) {
+                            Toast.makeText(appOrCtx, msg, Toast.LENGTH_SHORT).show();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+            });
+            mainHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    throw new SecurityException(msg);
+                }
+            }, 220L);
+        }
+        try {
+            Thread.sleep(360L);
+        } catch (InterruptedException ignored) {
+        }
+        try {
+            Process.killProcess(Process.myPid());
+        } catch (Throwable ignored) {
+        }
+        try {
+            Runtime.getRuntime().halt(1);
+        } catch (Throwable ignored) {
+        }
+        throw new SecurityException(msg);
     }
 
     private static byte[] sha256ZipEntryBytes(ZipFile zip, String entryName) throws Exception {

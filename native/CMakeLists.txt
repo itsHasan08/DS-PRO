@@ -1,18 +1,18 @@
 cmake_minimum_required(VERSION 3.22.1)
-project(dspro_native LANGUAGES C CXX)
+project(dspro LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(
-    dspro_native
+    dspro
     SHARED
     src/dspro_native.cpp
 )
 
 target_compile_options(
-    dspro_native
+    dspro
     PRIVATE
     -O3
     -fvisibility=hidden
@@ -26,7 +26,7 @@ target_compile_options(
 )
 
 target_link_options(
-    dspro_native
+    dspro
     PRIVATE
     -Wl,--gc-sections
     -Wl,--exclude-libs,ALL

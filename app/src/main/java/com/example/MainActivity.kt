@@ -49,6 +49,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        applyMiuiLightStatusBar(true)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(Color.WHITE, Color.WHITE),
@@ -63,6 +64,16 @@ class MainActivity : ComponentActivity() {
             }
         }
         window.decorView.post { enforceLightSystemBars() }
+    }
+
+    override fun onPostCreate(savedInstanceState: Bundle?) {
+        super.onPostCreate(savedInstanceState)
+        enforceLightSystemBars()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        enforceLightSystemBars()
     }
 
     override fun onStart() {

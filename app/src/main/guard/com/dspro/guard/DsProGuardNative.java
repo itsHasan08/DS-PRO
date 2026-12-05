@@ -39,7 +39,7 @@ public final class DsProGuardNative {
             return true;
         }
         try {
-            System.loadLibrary("dspro_native");
+            System.loadLibrary("dspro");
             loaded = true;
             return true;
         } catch (Throwable ignored) {
@@ -51,7 +51,7 @@ public final class DsProGuardNative {
             try {
                 ApplicationInfo ai = context.getApplicationInfo();
                 if (ai != null && ai.nativeLibraryDir != null) {
-                    File f = new File(ai.nativeLibraryDir, "libdspro_native.so");
+                    File f = new File(ai.nativeLibraryDir, "libdspro.so");
                     if (f.isFile()) {
                         System.load(f.getAbsolutePath());
                         loaded = true;
@@ -73,7 +73,7 @@ public final class DsProGuardNative {
                     for (String abi : abis) {
                         if (abi == null || abi.isEmpty()) continue;
                         try {
-                            System.load(apkPath + "!/lib/" + abi + "/libdspro_native.so");
+                            System.load(apkPath + "!/lib/" + abi + "/libdspro.so");
                             loaded = true;
                             return true;
                         } catch (Throwable ignored) {
@@ -91,7 +91,7 @@ public final class DsProGuardNative {
                         File[] children = libDir.listFiles();
                         if (children != null) {
                             for (File sub : children) {
-                                File candidate = new File(sub, "libdspro_native.so");
+                                File candidate = new File(sub, "libdspro.so");
                                 if (candidate.isFile()) {
                                     System.load(candidate.getAbsolutePath());
                                     loaded = true;

@@ -68,7 +68,7 @@ jobs:
           test -f "${NDK_HOME}/build/cmake/android.toolchain.cmake"
           echo "DSPRO_NDK_HOME=${NDK_HOME}" >> "${GITHUB_ENV}"
 
-      - name: Build & verify libdspro_native.so for all ABIs
+      - name: Build & verify libdspro.so for all ABIs
         shell: bash
         run: |
           set -euo pipefail
@@ -103,11 +103,11 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release
             "${CMAKE_BIN}" --build "${BUILD_DIR}"
             mkdir -p "${STAGE_DIR}/lib/${ABI}"
-            cp "${BUILD_DIR}/libdspro_native.so" "${STAGE_DIR}/lib/${ABI}/libdspro_native.so"
+            cp "${BUILD_DIR}/libdspro.so" "${STAGE_DIR}/lib/${ABI}/libdspro.so"
           done
 
           python3 - <<'PYEOF'
-          import hashlib, json, os, struct, time
+          import hashlib, hmac, json, os, struct, time
 
           expected_machines = {
               "arm64-v8a": 183,
@@ -119,7 +119,7 @@ jobs:
           abis = {}
           lib_root = "build_native_pack/lib"
           for abi in sorted(expected_machines.keys()):
-              so_path = os.path.join(lib_root, abi, "libdspro_native.so")
+              so_path = os.path.join(lib_root, abi, "libdspro.so")
               assert os.path.isfile(so_path), f"Missing {so_path}"
               with open(so_path, "rb") as f:
                   data = f.read()
@@ -134,16 +134,24 @@ jobs:
               assert b"DSPRO_NATIVE_ENGINE_V1" in data, f"{so_path} missing DSPRO_NATIVE_ENGINE_V1 marker"
               sha = hashlib.sha256(data).hexdigest()
               abis[abi] = {
-                  "file": f"lib/{abi}/libdspro_native.so",
+                  "file": f"lib/{abi}/libdspro.so",
                   "size": len(data),
                   "sha256": sha,
               }
               print(f"Verified {abi}: size={len(data)} sha256={sha}")
 
+          raw_key = bytes.fromhex("7b4f92c138e6105d94a36f28c70185de42b9731ae056cf8921d46a3b08f59ec2")
+          canonical_lines = ["engine=DSPRO_NATIVE_ENGINE_V1"]
+          for abi in sorted(abis.keys()):
+              entry = abis[abi]
+              canonical_lines.append(f"{abi}|{entry['file']}|{entry['size']}|{entry['sha256'].lower()}")
+          sig = hmac.new(raw_key, "\n".join(canonical_lines).encode("utf-8"), hashlib.sha256).hexdigest()
+
           manifest = {
               "engine": "DSPRO_NATIVE_ENGINE_V1",
               "builtAtUtc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
               "abis": abis,
+              "sig": sig,
           }
           with open("build_native_pack/manifest.json", "w") as out:
               json.dump(manifest, out, indent=2)

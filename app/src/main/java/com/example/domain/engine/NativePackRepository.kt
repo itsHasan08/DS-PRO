@@ -15,6 +15,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.zip.ZipFile
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class NativePackRepository(private val context: Context) {
 
@@ -52,8 +54,6 @@ class NativePackRepository(private val context: Context) {
         }
     }
 
-
-
     private fun resolveDisplayName(uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
@@ -88,16 +88,62 @@ class NativePackRepository(private val context: Context) {
         val sha256: String,
     )
 
+    data class ManifestAbiEntry(
+        val file: String,
+        val size: Long,
+        val sha256: String,
+    )
+
     companion object {
         const val PACK_DIR_NAME = "dspro_native_pack"
-        const val NATIVE_LIB_FILENAME = "libdspro_native.so"
-        const val NATIVE_SO_LIBRARY_NAME = "dspro_native"
+        const val NATIVE_LIB_FILENAME = "libdspro.so"
+        const val NATIVE_SO_LIBRARY_NAME = "dspro"
         const val NATIVE_ENGINE_MARKER = "DSPRO_NATIVE_ENGINE_V1"
         private const val META_FILE = "native_pack_meta.json"
         private const val MAX_IMPORT_BYTES = 80L * 1024L * 1024L
         private const val MAX_SINGLE_SO_BYTES = 24 * 1024 * 1024
 
         val SUPPORTED_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+
+        // XOR(0xA7)-masked HMAC-SHA256 pack signing key shared with build-native-pack.yml
+        private val MASKED_PACK_HMAC_KEY = byteArrayOf(
+            (0x7B xor 0xA7).toByte(), (0x4F xor 0xA7).toByte(), (0x92 xor 0xA7).toByte(), (0xC1 xor 0xA7).toByte(),
+            (0x38 xor 0xA7).toByte(), (0xE6 xor 0xA7).toByte(), (0x10 xor 0xA7).toByte(), (0x5D xor 0xA7).toByte(),
+            (0x94 xor 0xA7).toByte(), (0xA3 xor 0xA7).toByte(), (0x6F xor 0xA7).toByte(), (0x28 xor 0xA7).toByte(),
+            (0xC7 xor 0xA7).toByte(), (0x01 xor 0xA7).toByte(), (0x85 xor 0xA7).toByte(), (0xDE xor 0xA7).toByte(),
+            (0x42 xor 0xA7).toByte(), (0xB9 xor 0xA7).toByte(), (0x73 xor 0xA7).toByte(), (0x1A xor 0xA7).toByte(),
+            (0xE0 xor 0xA7).toByte(), (0x56 xor 0xA7).toByte(), (0xCF xor 0xA7).toByte(), (0x89 xor 0xA7).toByte(),
+            (0x21 xor 0xA7).toByte(), (0xD4 xor 0xA7).toByte(), (0x6A xor 0xA7).toByte(), (0x3B xor 0xA7).toByte(),
+            (0x08 xor 0xA7).toByte(), (0xF5 xor 0xA7).toByte(), (0x9E xor 0xA7).toByte(), (0xC2 xor 0xA7).toByte(),
+        )
+
+        fun computeManifestSignatureHex(abis: Map<String, ManifestAbiEntry>): String {
+            val canonical = buildString {
+                append("engine=")
+                append(NATIVE_ENGINE_MARKER)
+                for (abi in abis.keys.sorted()) {
+                    val item = abis[abi] ?: continue
+                    append('\n')
+                    append(abi)
+                    append('|')
+                    append(item.file)
+                    append('|')
+                    append(item.size)
+                    append('|')
+                    append(item.sha256.lowercase())
+                }
+            }
+            val key = ByteArray(MASKED_PACK_HMAC_KEY.size) { i ->
+                (MASKED_PACK_HMAC_KEY[i].toInt() xor 0xA7).toByte()
+            }
+            return try {
+                val mac = Mac.getInstance("HmacSHA256")
+                mac.init(SecretKeySpec(key, "HmacSHA256"))
+                mac.doFinal(canonical.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+            } finally {
+                key.fill(0)
+            }
+        }
 
         fun validateNativeElf(bytes: ByteArray, requireDsProMarker: Boolean = true): ElfValidationResult {
             require(bytes.size >= 4096) { "Native .so file is too small or corrupt." }
@@ -171,9 +217,9 @@ class NativePackRepository(private val context: Context) {
                 extractedByAbi[validated.abi] = elfBytes
                 mergeWithExisting = true
             } else {
-                // Treat as ZIP / APK native pack
+                // Treat as signed C+ZIP native pack (reject tampered, unsigned, or modified archives)
                 ZipFile(sourceFile).use { zip ->
-                    val manifestExpectedShaByAbi = readManifestAbis(zip)
+                    val manifestEntries = readAndVerifySignedManifest(zip)
                     val entries = zip.entries()
                     while (entries.hasMoreElements()) {
                         val entry = entries.nextElement()
@@ -182,44 +228,48 @@ class NativePackRepository(private val context: Context) {
                         require(!normalized.startsWith("/") && !normalized.split('/').contains("..")) {
                             "Rejected unsafe path inside archive: $normalized"
                         }
-                        if (!normalized.endsWith(".so")) continue
+                        if (normalized == "manifest.json") continue
+                        require(normalized.endsWith(".so")) {
+                            "Modified C+ZIP pack: unexpected entry $normalized."
+                        }
                         val pathParts = normalized.split('/').filter { it.isNotEmpty() }
-                        val abiFromPath = when {
-                            pathParts.size >= 3 && pathParts[0] == "lib" && pathParts[1] in SUPPORTED_ABIS -> pathParts[1]
-                            pathParts.size >= 2 && pathParts[0] in SUPPORTED_ABIS -> pathParts[0]
-                            else -> null
-                        } ?: continue
-
-                        val fileName = pathParts.last()
-                        val isPreferredName = fileName == NATIVE_LIB_FILENAME
-                        // Inside an APK containing multiple unrelated .so libraries, only accept libdspro_native.so
-                        // or an .so carrying DSPRO_NATIVE_ENGINE_V1.
-                        if (!isPreferredName && extractedByAbi.containsKey(abiFromPath)) continue
+                        val abiFromPath = if (
+                            pathParts.size == 3 &&
+                            pathParts[0] == "lib" &&
+                            pathParts[1] in SUPPORTED_ABIS &&
+                            pathParts[2] == NATIVE_LIB_FILENAME
+                        ) {
+                            pathParts[1]
+                        } else {
+                            error("Modified C+ZIP pack: invalid library path $normalized.")
+                        }
+                        val manifestItem = manifestEntries[abiFromPath]
+                            ?: error("Modified C+ZIP pack: unsigned ABI $abiFromPath.")
+                        require(manifestItem.file == normalized) {
+                            "Modified C+ZIP pack: path mismatch for $abiFromPath."
+                        }
 
                         val bytes = readZipEntryLimited(zip, entry, MAX_SINGLE_SO_BYTES)
-                        val elfCheck = runCatching { validateNativeElf(bytes, requireDsProMarker = true) }
-                        if (elfCheck.isFailure) {
-                            if (isPreferredName) {
-                                throw elfCheck.exceptionOrNull()!!
-                            }
-                            continue
+                        require(bytes.size.toLong() == manifestItem.size) {
+                            "Modified C+ZIP pack: size mismatch for $abiFromPath."
                         }
-                        val verified = elfCheck.getOrThrow()
+                        val verified = validateNativeElf(bytes, requireDsProMarker = true)
                         require(verified.abi == abiFromPath) {
                             "ABI mismatch in archive: $normalized is compiled for ${verified.abi}."
                         }
-                        manifestExpectedShaByAbi[abiFromPath]?.let { expected ->
-                            require(verified.sha256.equals(expected, ignoreCase = true)) {
-                                "SHA-256 mismatch for $abiFromPath inside manifest.json."
-                            }
+                        require(verified.sha256.equals(manifestItem.sha256, ignoreCase = true)) {
+                            "Modified C+ZIP pack: SHA-256 mismatch for $abiFromPath."
                         }
                         extractedByAbi[abiFromPath] = bytes
+                    }
+                    require(extractedByAbi.keys == manifestEntries.keys) {
+                        "Modified C+ZIP pack: missing signed native binary entry."
                     }
                 }
             }
 
             require(extractedByAbi.isNotEmpty()) {
-                "No valid DS PRO native .so library found. Build dspro-native-pack.zip from native/ or select a valid libdspro_native.so."
+                "No valid DS PRO native .so library found. Build dspro-native-pack.zip from native/ or select a valid libdspro.so."
             }
 
             packDir.mkdirs()
@@ -345,24 +395,53 @@ class NativePackRepository(private val context: Context) {
             return regex.find(json)?.groupValues?.getOrNull(1)?.toLongOrNull()
         }
 
-        private fun readManifestAbis(zip: ZipFile): Map<String, String> {
-            val entry = zip.getEntry("manifest.json") ?: return emptyMap()
-            return runCatching {
-                val bytes = readZipEntryLimited(zip, entry, 512 * 1024)
-                val raw = String(bytes, Charsets.UTF_8)
-                val out = linkedMapOf<String, String>()
-                for (abi in SUPPORTED_ABIS) {
-                    val blockRegex = Regex(
-                        """"${Regex.escape(abi)}"\s*:\s*\{[^}]*"sha256"\s*:\s*"([0-9a-fA-F]{64})"""",
-                        setOf(RegexOption.DOT_MATCHES_ALL),
-                    )
-                    val sha = blockRegex.find(raw)?.groupValues?.getOrNull(1)
-                    if (sha != null) {
-                        out[abi] = sha.lowercase()
-                    }
+        private fun readAndVerifySignedManifest(zip: ZipFile): Map<String, ManifestAbiEntry> {
+            val entry = zip.getEntry("manifest.json")
+                ?: error("Invalid C+ZIP pack: missing manifest.json signature.")
+            val bytes = readZipEntryLimited(zip, entry, 512 * 1024)
+            val raw = String(bytes, Charsets.UTF_8)
+
+            val engine = extractJsonString(raw, "engine")
+            require(engine == NATIVE_ENGINE_MARKER) {
+                "Invalid C+ZIP pack: unsupported engine manifest."
+            }
+            val sig = extractJsonString(raw, "sig")?.lowercase()
+                ?: error("Modified C+ZIP pack: missing manifest signature.")
+            require(sig.length == 64 && sig.all { it in '0'..'9' || it in 'a'..'f' }) {
+                "Modified C+ZIP pack: malformed manifest signature."
+            }
+
+            val out = linkedMapOf<String, ManifestAbiEntry>()
+            for (abi in SUPPORTED_ABIS) {
+                val blockRegex = Regex(
+                    """"${Regex.escape(abi)}"\s*:\s*\{([^}]*)\}""",
+                    setOf(RegexOption.DOT_MATCHES_ALL),
+                )
+                val body = blockRegex.find(raw)?.groupValues?.getOrNull(1) ?: continue
+                val file = extractJsonString(body, "file")
+                    ?: error("Modified C+ZIP pack: missing file field for $abi.")
+                val size = extractJsonLong(body, "size")
+                    ?: error("Modified C+ZIP pack: missing size field for $abi.")
+                val sha = extractJsonString(body, "sha256")?.lowercase()
+                    ?: error("Modified C+ZIP pack: missing sha256 field for $abi.")
+                require(sha.length == 64 && sha.all { it in '0'..'9' || it in 'a'..'f' }) {
+                    "Modified C+ZIP pack: invalid sha256 for $abi."
                 }
-                out
-            }.getOrDefault(emptyMap())
+                out[abi] = ManifestAbiEntry(file = file, size = size, sha256 = sha)
+            }
+            require(out.isNotEmpty()) {
+                "Invalid C+ZIP pack: no ABI entries found in manifest.json."
+            }
+
+            val expectedSig = computeManifestSignatureHex(out)
+            val matches = MessageDigest.isEqual(
+                sig.toByteArray(Charsets.US_ASCII),
+                expectedSig.toByteArray(Charsets.US_ASCII),
+            )
+            require(matches) {
+                "Modified C+ZIP pack: manifest signature verification failed."
+            }
+            return out
         }
 
         private fun readZipEntryLimited(zip: ZipFile, entry: java.util.zip.ZipEntry, maxBytes: Int): ByteArray {

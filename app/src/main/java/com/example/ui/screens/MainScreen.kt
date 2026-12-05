@@ -503,8 +503,8 @@ private fun ApkSelectorCard(
             {
                 StatusPill(
                     text = "C+",
-                    containerColor = SuccessTint,
-                    contentColor = SuccessEmerald,
+                    containerColor = ProBlue,
+                    contentColor = PureWhite,
                     modifier = Modifier.testTag("apk_card_c_plus_badge"),
                 )
             }
@@ -764,11 +764,13 @@ private val INFO_ANTI_DUMP = ProtectionFeatureInfo(
 private val INFO_APK_VERIFY = ProtectionFeatureInfo(
     id = "apk_verify",
     title = "APK Verify",
-    fullName = "APK Verification Policy",
-    summary = "Provides a dedicated APK verification switch for custom runtime checks.",
+    fullName = "Full APK Integrity Verification",
+    summary = "Verifies every file, icon, logo, resource, and manifest inside the APK against unauthorized edits.",
     protections = listOf(
-        "Verification button ready for upcoming APK verification rules",
-        "Works alongside all Runtime Guard and DS PRO hardening options",
+        "Checks all resources, icons, logos, layouts, assets, libraries, and DEX files",
+        "Detects even a single character, byte, or asset change anywhere in the APK",
+        "Blocks file additions or removals while still allowing normal APK signing",
+        "Immediately stops modified apps with a MODIFICATION DETECTED error",
     ),
 )
 
@@ -847,13 +849,13 @@ private val INFO_STRIP_DEX_DEBUG = ProtectionFeatureInfo(
 private val INFO_NATIVE_SHIELD = ProtectionFeatureInfo(
     id = "native_protection",
     title = "C+ Guard",
-    fullName = "C+ Guard (.so) Memory DEX Erasure & Key Binding",
-    summary = "Embeds libdspro_native.so to wipe InMemoryDexClassLoader headers in RAM and lock DEX decryption keys to verified native execution.",
+    fullName = "Native C++ Memory & Key Protection",
+    summary = "Uses a hardened native engine to erase protected DEX traces from RAM and guard decryption keys at runtime.",
     protections = listOf(
-        "Erases anonymous/memfd DEX magic headers right after ART maps protected classes",
-        "Derives AES-256 DEX decryption keys inside C++ and poisons keys under Frida/ptrace",
-        "Runs a continuous C++ background watchdog with prctl(PR_SET_DUMPABLE, 0)",
-        "Verifies SHA-256 digests of every injected lib/<abi>/libdspro_native.so binary",
+        "Removes decrypted code headers from memory right after app loading",
+        "Protects decryption keys inside compiled native code against hooking tools",
+        "Monitors the running process continuously to block memory dumpers",
+        "Checks native library integrity automatically before allowing execution",
     ),
 )
 
@@ -870,8 +872,8 @@ private fun buildRuntimeDescriptors(vm: MainViewModel): List<ToggleDescriptor> =
 
 private fun buildBinaryDescriptors(vm: MainViewModel): List<ToggleDescriptor> = listOf(
     ToggleDescriptor(INFO_DSPRO_ENCRYPT, "switch_dspro_dex_encryption", { it.dsProDexEncryption }) { v -> vm.updateConfig { it.copy(dsProDexEncryption = v) } },
-    ToggleDescriptor(INFO_STRING_ENCRYPTION, "switch_string_encryption", { it.stringEncryption }) { v -> vm.updateConfig { it.copy(stringEncryption = v) } },
     ToggleDescriptor(INFO_NATIVE_SHIELD, "switch_native_protection", { it.nativeProtection }) { v -> vm.toggleNativeProtection(v) },
+    ToggleDescriptor(INFO_STRING_ENCRYPTION, "switch_string_encryption", { it.stringEncryption }) { v -> vm.updateConfig { it.copy(stringEncryption = v) } },
     ToggleDescriptor(INFO_RESOURCE_ENCRYPTION, "switch_resource_encryption", { it.resourceEncryption }) { v -> vm.updateConfig { it.copy(resourceEncryption = v) } },
     ToggleDescriptor(INFO_DISABLE_DEBUGGABLE, "switch_disable_debuggable", { it.disableDebuggable }) { v -> vm.updateConfig { it.copy(disableDebuggable = v) } },
     ToggleDescriptor(INFO_STRIP_DEX_DEBUG, "switch_strip_dex_debug", { it.stripDexDebug }) { v -> vm.updateConfig { it.copy(stripDexDebug = v) } },

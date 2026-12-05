@@ -42,6 +42,7 @@ data class ProtectionConfig(
             antiScreenshot ||
             antiTampering ||
             antiDump ||
+            apkVerify ||
             deviceCertificate
 
     val requiresAssetVault: Boolean
