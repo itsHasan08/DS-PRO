@@ -20,8 +20,22 @@ public final class DsProGuardNative {
         return loaded;
     }
 
+    private static boolean tryProbeBound() {
+        try {
+            if (_nc(3) > 0) {
+                loaded = true;
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     static synchronized boolean tryLoad(String apkPath, Context context) {
         if (loaded) {
+            return true;
+        }
+        if (tryProbeBound()) {
             return true;
         }
         try {
@@ -29,6 +43,9 @@ public final class DsProGuardNative {
             loaded = true;
             return true;
         } catch (Throwable ignored) {
+            if (tryProbeBound()) {
+                return true;
+            }
         }
         if (context != null) {
             try {
@@ -42,6 +59,9 @@ public final class DsProGuardNative {
                     }
                 }
             } catch (Throwable ignored) {
+                if (tryProbeBound()) {
+                    return true;
+                }
             }
         }
         if (apkPath != null && !apkPath.isEmpty()) {
@@ -57,6 +77,9 @@ public final class DsProGuardNative {
                             loaded = true;
                             return true;
                         } catch (Throwable ignored) {
+                            if (tryProbeBound()) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -79,6 +102,9 @@ public final class DsProGuardNative {
                     }
                 }
             } catch (Throwable ignored) {
+                if (tryProbeBound()) {
+                    return true;
+                }
             }
         }
         return false;

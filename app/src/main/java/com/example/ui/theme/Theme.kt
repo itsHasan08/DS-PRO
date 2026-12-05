@@ -2,6 +2,8 @@ package com.example.ui.theme
 
 import android.app.Activity
 import android.os.Build
+import android.view.View
+import android.view.WindowInsetsController
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -69,9 +71,21 @@ fun DsProTheme(
                     }
                     window.isNavigationBarContrastEnforced = false
                 }
-                WindowCompat.getInsetsController(window, view).apply {
+                WindowCompat.getInsetsController(window, window.decorView).apply {
                     isAppearanceLightStatusBars = true
                     isAppearanceLightNavigationBars = true
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    window.insetsController?.setSystemBarsAppearance(mask, mask)
+                } else {
+                    @Suppress("DEPRECATION")
+                    var vis = window.decorView.systemUiVisibility
+                    @Suppress("DEPRECATION")
+                    vis = vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    @Suppress("DEPRECATION")
+                    window.decorView.systemUiVisibility = vis
                 }
             }
         }

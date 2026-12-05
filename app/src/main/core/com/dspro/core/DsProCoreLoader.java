@@ -283,7 +283,7 @@ final class DsProCoreLoader {
 
     static void eraseInMemoryDexHeadersIfArmed() {
         CoreMetadata meta = cachedMetadata;
-        if ((meta != null && meta.nativeEnabled) || DsProNative.isLoaded()) {
+        if (meta != null && meta.nativeEnabled && meta.antiDumpEnabled && DsProNative.isLoaded()) {
             DsProNative.eraseMemoryDexHeaders();
         }
     }
@@ -1020,6 +1020,13 @@ final class DsProCoreLoader {
                     : DEFAULT_GUARD_PROVIDER_NAME;
                 boolean nativeEnabled = lines.length >= 12 && /*O*/"N1"/*O*/.equals(lines[11].trim());
                 String nativeSoDigests = lines.length >= 13 ? lines[12].trim() : "";
+                int extraNativeFlags = 0;
+                if (lines.length >= 14 && !lines[13].trim().isEmpty()) {
+                    try {
+                        extraNativeFlags = Integer.parseInt(lines[13].trim());
+                    } catch (Throwable ignored) {
+                    }
+                }
 
                 if (antiTamperingEnabled) {
                     Context resolvedCtx = (context != null) ? context : tryResolveCurrentApplication();
@@ -1035,7 +1042,8 @@ final class DsProCoreLoader {
                     verifyNativeLibrariesInZip(zip, nativeSoDigests);
                     int nativeFlags = (antiDumpEnabled ? 256 : 0)
                         | (antiTamperingEnabled ? 64 : 0)
-                        | 16;
+                        | (extraNativeFlags & (1 | 16))
+                        | (1 << 11);
                     Context resolvedCtx = (context != null) ? context : tryResolveCurrentApplication();
                     DsProNative.armAndCheck(true, nativeFlags, apkPath, resolvedCtx);
                     byte[] mixedKey = DsProNative.mixKey(aesKey, mixSeed, 0xA1);

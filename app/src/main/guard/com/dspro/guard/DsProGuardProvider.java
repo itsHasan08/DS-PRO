@@ -101,7 +101,7 @@ import javax.net.ssl.X509TrustManager;
 /**
  * Runtime protection guard compiled into ds_pro_guard.dex and injected into protected APKs.
  * Reads encrypted binary security configuration from assets/dspro_guard.bin, wipes keys immediately,
- * dynamically mounts encrypted assets from assets/dspro_res.bin when present, enforces DEX Integrity,
+ * dynamically mounts encrypted assets from assets/dspro_res.bin when present, enforces APK integrity,
  * Device Certificate & runtime security checks, and runs a low-overhead background watchdog.
  */
 public final class DsProGuardProvider extends ContentProvider {
@@ -113,7 +113,6 @@ public final class DsProGuardProvider extends ContentProvider {
     private static final int FLAG_ANTI_SCREENSHOT = 1 << 5;
     private static final int FLAG_ANTI_TAMPERING = 1 << 6;
     private static final int FLAG_ANTI_DUMP = 1 << 8;
-    private static final int FLAG_DEX_INTEGRITY = 1 << 9;
     private static final int FLAG_DEVICE_CERTIFICATE = 1 << 10;
     private static final int FLAG_NATIVE_PROTECTION = 1 << 11;
 
@@ -273,18 +272,15 @@ public final class DsProGuardProvider extends ContentProvider {
     private static final class GuardPolicy {
         final int flags;
         final List<String> integrityEntries;
-        final List<String> dexIntegrityEntries;
         final String nativeDigestsSpec;
 
         GuardPolicy(
             int flags,
             List<String> integrityEntries,
-            List<String> dexIntegrityEntries,
             String nativeDigestsSpec
         ) {
             this.flags = flags;
             this.integrityEntries = integrityEntries;
-            this.dexIntegrityEntries = dexIntegrityEntries;
             this.nativeDigestsSpec = nativeDigestsSpec != null ? nativeDigestsSpec : "";
         }
 
@@ -408,7 +404,6 @@ public final class DsProGuardProvider extends ContentProvider {
         final boolean detectRoot = policy != null && policy.has(FLAG_DETECT_ROOT);
         final boolean antiDump = policy != null && policy.has(FLAG_ANTI_DUMP);
         final boolean antiTampering = policy != null && policy.has(FLAG_ANTI_TAMPERING);
-        final boolean dexIntegrity = policy != null && policy.has(FLAG_DEX_INTEGRITY);
         final boolean deviceCertificate = policy != null && policy.has(FLAG_DEVICE_CERTIFICATE);
 
         if (appCtx instanceof Application) {
@@ -499,7 +494,7 @@ public final class DsProGuardProvider extends ContentProvider {
             );
         }
 
-        if (policy != null && (detectRoot || antiDump || detectDebugger || antiTampering || dexIntegrity || deviceCertificate)) {
+        if (policy != null && (detectRoot || antiDump || detectDebugger || antiTampering || deviceCertificate || policy.has(FLAG_NATIVE_PROTECTION))) {
             startLiveWatchdog(appCtx != null ? appCtx : context, policy);
         }
     }
@@ -797,9 +792,6 @@ public final class DsProGuardProvider extends ContentProvider {
         }
         if (policy.has(FLAG_NATIVE_PROTECTION)) {
             DsProGuardNative.armAndCheck(true, policy.flags, context.getPackageCodePath(), context);
-            if (policy.has(FLAG_ANTI_DUMP) || DsProGuardNative.isLoaded()) {
-                DsProGuardNative.eraseMemoryDexHeaders();
-            }
         }
     }
 
@@ -815,7 +807,6 @@ public final class DsProGuardProvider extends ContentProvider {
                 int cycle = 0;
                 boolean attestedOnce = false;
                 boolean fullIntegrityChecked = false;
-                boolean fullDexChecked = false;
                 while (true) {
                     try {
                         long sleepMs;
@@ -887,23 +878,11 @@ public final class DsProGuardProvider extends ContentProvider {
                                     return;
                                 }
                             }
-                            if (cycle == 0 || (cycle % 4 == 0)) {
+                            if (policy.has(FLAG_ANTI_DUMP) && cycle >= 3 && (cycle % 4 == 0)) {
                                 DsProGuardNative.eraseMemoryDexHeaders();
                             }
                             if (DsProGuardNative.pollNativeStatus() != 0) {
                                 hardKillOnThreat(/*O*/"Native runtime threat blocked"/*O*/);
-                                return;
-                            }
-                        }
-                        if (policy.has(FLAG_DEX_INTEGRITY)) {
-                            if (!fullDexChecked) {
-                                fullDexChecked = true;
-                                if (!verifyDexIntegrity(appContext, policy.dexIntegrityEntries)) {
-                                    triggerMainCrash(mainHandler, /*O*/"DEX integrity violation detected"/*O*/);
-                                    return;
-                                }
-                            } else if (cycle % 12 == 0 && !verifyDexStructureQuick(appContext, policy.dexIntegrityEntries)) {
-                                triggerMainCrash(mainHandler, /*O*/"DEX integrity violation detected"/*O*/);
                                 return;
                             }
                         }
@@ -1130,21 +1109,7 @@ public final class DsProGuardProvider extends ContentProvider {
                     integrityEntries.add(row);
                 }
             }
-            int dexCountIdx = 3 + integrityCount;
-            List<String> dexIntegrityEntries = Collections.emptyList();
-            int extraStartIdx = dexCountIdx;
-            if (dexCountIdx < lines.length && !lines[dexCountIdx].trim().isEmpty()) {
-                int dexIntegrityCount = Integer.parseInt(lines[dexCountIdx].trim());
-                List<String> parsedDex = new ArrayList<>(Math.max(0, dexIntegrityCount));
-                for (int i = 0; i < dexIntegrityCount && (dexCountIdx + 1 + i) < lines.length; i++) {
-                    String row = lines[dexCountIdx + 1 + i].trim();
-                    if (!row.isEmpty()) {
-                        parsedDex.add(row);
-                    }
-                }
-                dexIntegrityEntries = Collections.unmodifiableList(parsedDex);
-                extraStartIdx = dexCountIdx + 1 + Math.max(0, dexIntegrityCount);
-            }
+            int extraStartIdx = 3 + Math.max(0, integrityCount);
             String nativeDigestsSpec = "";
             for (int idx = extraStartIdx; idx < lines.length; idx++) {
                 String row = lines[idx].trim();
@@ -1156,7 +1121,6 @@ public final class DsProGuardProvider extends ContentProvider {
             return new GuardPolicy(
                 flags,
                 Collections.unmodifiableList(integrityEntries),
-                dexIntegrityEntries,
                 nativeDigestsSpec
             );
         } catch (SecurityException se) {
@@ -1225,132 +1189,6 @@ public final class DsProGuardProvider extends ContentProvider {
             v = (v << 8) | (bytes[off + i] & 0xFFL);
         }
         return v;
-    }
-
-    private static boolean verifyDexStructureQuick(Context context, List<String> expectedEntries) {
-        if (context == null || expectedEntries == null || expectedEntries.isEmpty()) {
-            return false;
-        }
-        try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
-            Map<String, Integer> expectedSizes = new HashMap<>(expectedEntries.size());
-            for (String row : expectedEntries) {
-                String[] parts = row.split("\\|", 4);
-                if (parts.length != 4) {
-                    return false;
-                }
-                expectedSizes.put(parts[3].trim(), Integer.parseInt(parts[2].trim()));
-            }
-            int apkDexCount = 0;
-            Enumeration<? extends ZipEntry> entries = apkZip.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry e = entries.nextElement();
-                String name = e.getName();
-                if (isRootClassesDex(name)) {
-                    apkDexCount++;
-                    Integer expectedSize = expectedSizes.get(name);
-                    if (expectedSize == null || e.getSize() != expectedSize.longValue()) {
-                        return false;
-                    }
-                }
-            }
-            return apkDexCount == expectedSizes.size();
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    private static boolean verifyDexIntegrity(Context context, List<String> expectedEntries) {
-        if (context == null || expectedEntries == null || expectedEntries.isEmpty()) {
-            return false;
-        }
-        try (ZipFile apkZip = new ZipFile(context.getPackageCodePath())) {
-            Map<String, String> expectedByName = new HashMap<>(expectedEntries.size());
-            for (String row : expectedEntries) {
-                String[] parts = row.split("\\|", 4);
-                if (parts.length != 4) {
-                    return false;
-                }
-                expectedByName.put(parts[3].trim(), row);
-            }
-
-            // Ensure no extra/untracked classes*.dex was injected into the APK root
-            int apkDexCount = 0;
-            Enumeration<? extends ZipEntry> entries = apkZip.entries();
-            while (entries.hasMoreElements()) {
-                ZipEntry e = entries.nextElement();
-                String name = e.getName();
-                if (isRootClassesDex(name)) {
-                    apkDexCount++;
-                    if (!expectedByName.containsKey(name)) {
-                        return false;
-                    }
-                }
-            }
-            if (apkDexCount != expectedByName.size()) {
-                return false;
-            }
-
-            MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
-            MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-            for (Map.Entry<String, String> target : expectedByName.entrySet()) {
-                String entryName = target.getKey();
-                String[] parts = target.getValue().split("\\|", 4);
-                String expectedSha256 = parts[0].trim().toLowerCase(Locale.US);
-                long expectedAdler = Long.parseLong(parts[1].trim());
-                int expectedSize = Integer.parseInt(parts[2].trim());
-
-                ZipEntry entry = apkZip.getEntry(entryName);
-                if (entry == null) {
-                    return false;
-                }
-                byte[] dexBytes;
-                try (InputStream in = apkZip.getInputStream(entry)) {
-                    ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, expectedSize));
-                    byte[] buf = new byte[32768];
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        out.write(buf, 0, n);
-                    }
-                    dexBytes = out.toByteArray();
-                }
-
-                if (dexBytes.length != expectedSize || dexBytes.length < 0x70) {
-                    return false;
-                }
-                if (dexBytes[0] != 'd' || dexBytes[1] != 'e' || dexBytes[2] != 'x' || dexBytes[3] != '\n') {
-                    return false;
-                }
-                ByteBuffer hdr = ByteBuffer.wrap(dexBytes, 0, 0x70).order(ByteOrder.LITTLE_ENDIAN);
-                if (hdr.getInt(32) != dexBytes.length || hdr.getInt(36) != 0x70 || hdr.getInt(40) != 0x12345678) {
-                    return false;
-                }
-
-                long headerAdler = hdr.getInt(8) & 0xFFFFFFFFL;
-                Adler32 adler = new Adler32();
-                adler.update(dexBytes, 12, dexBytes.length - 12);
-                if (headerAdler != expectedAdler || adler.getValue() != headerAdler) {
-                    return false;
-                }
-
-                sha1.reset();
-                sha1.update(dexBytes, 32, dexBytes.length - 32);
-                byte[] actualSha1 = sha1.digest();
-                for (int i = 0; i < 20; i++) {
-                    if (actualSha1[i] != dexBytes[12 + i]) {
-                        return false;
-                    }
-                }
-
-                sha256.reset();
-                sha256.update(dexBytes);
-                if (!expectedSha256.equals(toLowerHex(sha256.digest()))) {
-                    return false;
-                }
-            }
-            return true;
-        } catch (Throwable t) {
-            return false;
-        }
     }
 
     private static boolean isRootClassesDex(String name) {

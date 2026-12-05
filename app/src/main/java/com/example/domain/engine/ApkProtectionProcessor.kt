@@ -36,12 +36,9 @@ data class ArchiveTransformStats(
     val encryptedStringsCount: Int,
     val encryptedResourceCount: Int,
     val encryptedAssistCount: Int = 0,
-    val cfoTransformedUnits: Int,
-    val cfoMethodsScanned: Int,
     val injectedGuardDexName: String?,
     val dexDebugItemsCleared: Int,
     val integrityCount: Int,
-    val dexIntegrityCount: Int,
     val playQueriesInjected: Boolean = false,
     val captureQueriesInjected: Boolean = false,
     val protectionIdentifierEmbedded: Boolean = false,
@@ -123,10 +120,10 @@ class ApkProtectionProcessor(
         val nativeBinaries = if (config.nativeProtection) {
             val loaded = nativePackRepository.loadNativeBinaries()
             if (loaded.isEmpty()) {
-                val msg = "Native C++ Engine (.so) pack is not installed. Import or download the native pack first."
+                val msg = "C+ZIP (.so) pack is not installed. Import C+ZIP first."
                 steps += ProtectionStepResult(
                     id = "native_pack",
-                    title = "Native C++ Engine",
+                    title = "C+ Guard",
                     status = StepStatus.FAILED,
                     detail = msg,
                 )
@@ -211,7 +208,7 @@ class ApkProtectionProcessor(
         if (config.nativeProtection && stats.injectedNativeAbis.isNotEmpty()) {
             steps += ProtectionStepResult(
                 id = "native_pack",
-                title = "Native C++ Shield",
+                title = "C+ Guard",
                 status = StepStatus.SUCCESS,
                 detail = "Injected libdspro_native.so (${stats.injectedNativeAbis.joinToString(", ")}) + native key binding",
             )
@@ -225,14 +222,22 @@ class ApkProtectionProcessor(
                 if (config.antiScreenshot) add("Screen Guard")
                 if (config.antiTampering) add("Modified Guard(${stats.integrityCount})")
                 if (config.antiDump) add("Anti Dump")
-                if (config.dexIntegrityProtection) add("DEX Integrity(${stats.dexIntegrityCount})")
-                if (config.nativeProtection) add("Native C++ Shield")
+                if (config.nativeProtection) add("C+ Guard")
             }
             steps += ProtectionStepResult(
                 id = "guard",
                 title = "Runtime Guard Injected",
                 status = StepStatus.SUCCESS,
                 detail = "${stats.injectedGuardDexName ?: "classes2.dex"} -> encrypted policy (${guards.joinToString(", ")})",
+            )
+        }
+
+        if (config.apkVerify) {
+            steps += ProtectionStepResult(
+                id = "apk_verify",
+                title = "APK Verify",
+                status = StepStatus.SUCCESS,
+                detail = "APK Verify enabled (awaiting custom verification rules).",
             )
         }
 
@@ -249,10 +254,9 @@ class ApkProtectionProcessor(
             )
         }
 
-        if (config.stripDexDebug || config.controlFlowObfuscation || config.resourceEncryption) {
+        if (config.stripDexDebug || config.resourceEncryption) {
             val binaryParts = buildList {
                 if (config.stripDexDebug) add("Strip DEX Debug (${stats.dexDebugItemsCleared} symbols)")
-                if (config.controlFlowObfuscation) add("Obfuscation (${stats.cfoTransformedUnits} edges / ${stats.cfoMethodsScanned} methods)")
                 if (config.resourceEncryption) {
                     add("Resource Encryption (${stats.encryptedResourceCount} assets)")
                 }
@@ -560,15 +564,12 @@ class ApkProtectionProcessor(
             }
             if (config.nativeProtection) {
                 require(nativeBinaries.isNotEmpty()) {
-                    "Native C++ Engine (.so) pack is required when Native C++ Shield is enabled."
+                    "C+ZIP (.so) pack is required when C+ Guard is enabled."
                 }
             }
 
             val integrityLines = mutableListOf<String>()
-            val dexIntegrityLines = mutableListOf<String>()
             var dexDebugItemsCleared = 0
-            var cfoTransformedUnits = 0
-            var cfoMethodsScanned = 0
             var encryptedStringsCount = 0
             var encryptedResourceCount = 0
             var encryptedAssistCount = 0
@@ -698,12 +699,6 @@ class ApkProtectionProcessor(
                                 dexBytes = strippedDex
                                 dexDebugItemsCleared += dexStats.sourceFilesCleared + dexStats.debugInfosCleared
                             }
-                            if (config.controlFlowObfuscation) {
-                                val (cfoDex, cfoStats) = DexPatcher.obfuscateControlFlow(dexBytes)
-                                dexBytes = cfoDex
-                                cfoMethodsScanned += cfoStats.methodsScanned
-                                cfoTransformedUnits += cfoStats.transformedUnits
-                            }
                             collectedDex += name to dexBytes
                             continue
                         }
@@ -801,7 +796,7 @@ class ApkProtectionProcessor(
 
                     val nativeSoDigestPairs = mutableListOf<String>()
                     if (config.nativeProtection) {
-                        onStageProgress?.invoke(52, "Injecting 16KB-aligned Native C++ Engine (.so)...")
+                        onStageProgress?.invoke(52, "Injecting 16KB-aligned C+ Guard (.so)...")
                         val targetAbis = if (existingNativeAbis.isNotEmpty()) {
                             val matched = existingNativeAbis.filter { it in nativeBinaries.keys }
                             require(matched.isNotEmpty()) {
@@ -956,7 +951,6 @@ class ApkProtectionProcessor(
                             workingCoreDex
                         }
                         mutatedCore = DexPatcher.stripDebugInfo(mutatedCore).first
-                        mutatedCore = DexPatcher.obfuscateControlFlow(mutatedCore).first
                         workingCoreDex = mutatedCore
                     }
 
@@ -981,7 +975,6 @@ class ApkProtectionProcessor(
                             workingGuardDex
                         }
                         mutatedGuard = DexPatcher.stripDebugInfo(mutatedGuard).first
-                        mutatedGuard = DexPatcher.obfuscateControlFlow(mutatedGuard).first
                         workingGuardDex = mutatedGuard
                     }
 
@@ -1029,11 +1022,12 @@ class ApkProtectionProcessor(
                             requireGuard = config.requiresRuntimeGuard || config.nativeProtection,
                             antiDumpEnabled = config.antiDump,
                             encryptStrings = config.stringEncryption,
-                            dexIntegrityEnabled = config.dexIntegrityProtection,
                             antiTamperingEnabled = config.antiTampering,
                             guardProviderClass = if (effectiveInjectGuard) AxmlManifestPatcher.GUARD_PROVIDER_CLASS else "",
                             nativeEnabled = config.nativeProtection,
                             nativeSoDigests = nativeSoDigestsSpec,
+                            detectRoot = config.detectRoot,
+                            detectDebugger = config.detectDebugger,
                             coreDexSha256 = coreDexSha256,
                             guardDexSha256 = guardDexSha256,
                             manifestSha256 = manifestSha256,
@@ -1056,9 +1050,6 @@ class ApkProtectionProcessor(
                             if (config.antiTampering) {
                                 integrityLines += "${sha256Hex(workingCoreDex)}|classes.dex"
                             }
-                            if (config.dexIntegrityProtection) {
-                                dexIntegrityLines += buildDexIntegrityLine("classes.dex", workingCoreDex)
-                            }
                         }
 
                         if (workingGuardDex != null) {
@@ -1067,9 +1058,6 @@ class ApkProtectionProcessor(
                             if (writeZipBytes(countingOut, zipOut, written, guardDexName, workingGuardDex)) {
                                 if (config.antiTampering) {
                                     integrityLines += "${sha256Hex(workingGuardDex)}|$guardDexName"
-                                }
-                                if (config.dexIntegrityProtection) {
-                                    dexIntegrityLines += buildDexIntegrityLine(guardDexName, workingGuardDex)
                                 }
                             }
                         }
@@ -1104,9 +1092,6 @@ class ApkProtectionProcessor(
                                 if (config.antiTampering) {
                                     integrityLines += "${sha256Hex(dexBytes)}|$dexName"
                                 }
-                                if (config.dexIntegrityProtection) {
-                                    dexIntegrityLines += buildDexIntegrityLine(dexName, dexBytes)
-                                }
                             }
                         }
                         if (workingGuardDex != null) {
@@ -1117,9 +1102,6 @@ class ApkProtectionProcessor(
                                 if (config.antiTampering) {
                                     integrityLines += "${sha256Hex(workingGuardDex)}|$guardDexName"
                                 }
-                                if (config.dexIntegrityProtection) {
-                                    dexIntegrityLines += buildDexIntegrityLine(guardDexName, workingGuardDex)
-                                }
                             }
                         }
                     }
@@ -1127,7 +1109,6 @@ class ApkProtectionProcessor(
                     val dexModified = (config.requiresCoreDexContainer && workingCoreDex != null) ||
                         (effectiveInjectGuard && workingGuardDex != null) ||
                         config.stripDexDebug ||
-                        config.controlFlowObfuscation ||
                         (previousGuardClass != null) ||
                         entryBound
                     if (!dexModified && deferredDexoptProfiles.isNotEmpty()) {
@@ -1182,13 +1163,12 @@ class ApkProtectionProcessor(
                             mixSeed = activeMixSeed,
                             manifestSha256 = manifestSha256,
                             integrityEntries = integrityLines,
-                            dexIntegrityEntries = dexIntegrityLines,
                             coreLoaderClass = if (config.requiresCoreDexContainer) CORE_LOADER_CLASS else "NONE",
                             nativeSoDigests = nativeSoDigestsSpec,
                         )
                         writeZipBytes(countingOut, zipOut, written, guardAssetName, encryptedPolicyBytes, keepStored = true)
                     } else preservedGuardPolicyBytes?.let { existingGuard ->
-                        val dexUpdated = config.stripDexDebug || config.controlFlowObfuscation
+                        val dexUpdated = config.stripDexDebug
                         val outGuardBytes = if (manifestChanged || dexUpdated) {
                             val (guardSeedOld, _, mixSeedOld) = getOldSeeds()
                             val oldManifestSha256 = MessageDigest.getInstance("SHA-256").digest(rawManifest)
@@ -1234,12 +1214,9 @@ class ApkProtectionProcessor(
                 encryptedStringsCount = encryptedStringsCount,
                 encryptedResourceCount = encryptedResourceCount,
                 encryptedAssistCount = encryptedAssistCount,
-                cfoTransformedUnits = cfoTransformedUnits,
-                cfoMethodsScanned = cfoMethodsScanned,
                 injectedGuardDexName = injectedGuardDexName,
                 dexDebugItemsCleared = dexDebugItemsCleared,
                 integrityCount = integrityLines.size,
-                dexIntegrityCount = dexIntegrityLines.size,
                 playQueriesInjected = playQueriesInjected,
                 captureQueriesInjected = captureQueriesInjected,
                 protectionIdentifierEmbedded = protectionIdentifierEmbedded,
@@ -1254,15 +1231,6 @@ class ApkProtectionProcessor(
             val bytes: ByteArray,
             val keepStored: Boolean,
         )
-
-        private fun buildDexIntegrityLine(entryName: String, dexBytes: ByteArray): String {
-            val adler = if (dexBytes.size >= 12) {
-                ByteBuffer.wrap(dexBytes).order(ByteOrder.LITTLE_ENDIAN).getInt(8).toLong() and 0xFFFFFFFFL
-            } else {
-                0L
-            }
-            return "${sha256Hex(dexBytes)}|$adler|${dexBytes.size}|$entryName"
-        }
 
         private fun isProtectedSystemOrEngineAsset(lower: String): Boolean {
             if (lower.startsWith("assets/dspro_") ||
@@ -1421,11 +1389,12 @@ class ApkProtectionProcessor(
             requireGuard: Boolean,
             antiDumpEnabled: Boolean,
             encryptStrings: Boolean,
-            dexIntegrityEnabled: Boolean,
             antiTamperingEnabled: Boolean = false,
             guardProviderClass: String = "",
             nativeEnabled: Boolean = false,
             nativeSoDigests: String = "",
+            detectRoot: Boolean = false,
+            detectDebugger: Boolean = false,
             coreDexSha256: ByteArray,
             guardDexSha256: ByteArray,
             manifestSha256: ByteArray,
@@ -1489,16 +1458,6 @@ class ApkProtectionProcessor(
             }
             pepper.fill(0)
 
-            // Precompute original SHA-256 of each DEX payload for runtime DEX Integrity Protection
-            val dexPayloadDigests = if (dexIntegrityEnabled) {
-                dexPayloads.joinToString(",") { bytes ->
-                    sha256.reset()
-                    toLowerHex(sha256.digest(bytes))
-                }
-            } else {
-                ""
-            }
-
             val aesKeyHex = toLowerHex(rawAesKey)
             rawAesKey.fill(0)
             val metaPlain = buildString {
@@ -1510,11 +1469,13 @@ class ApkProtectionProcessor(
                 appendLine("Z1")
                 appendLine(if (antiDumpEnabled) "1" else "0")
                 appendLine(if (encryptStrings) "S1" else "S0")
-                appendLine(dexPayloadDigests)
+                appendLine("")
                 appendLine(if (antiTamperingEnabled) "M1" else "M0")
                 appendLine(guardProviderClass)
                 appendLine(if (nativeEnabled) "N1" else "N0")
-                append(nativeSoDigests)
+                appendLine(nativeSoDigests)
+                val extraNativeSubFlags = (if (detectRoot) 1 else 0) or (if (detectDebugger) 16 else 0)
+                append(extraNativeSubFlags)
             }.toByteArray(Charsets.UTF_8)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -1634,7 +1595,6 @@ class ApkProtectionProcessor(
             mixSeed: ByteArray,
             manifestSha256: ByteArray,
             integrityEntries: List<String>,
-            dexIntegrityEntries: List<String>,
             coreLoaderClass: String = "NONE",
             nativeSoDigests: String = "",
         ): ByteArray {
@@ -1644,19 +1604,15 @@ class ApkProtectionProcessor(
             if (config.antiScreenshot) flags = flags or (1 shl 5)
             if (config.antiTampering) flags = flags or (1 shl 6)
             if (config.antiDump) flags = flags or (1 shl 8)
-            if (config.dexIntegrityProtection) flags = flags or (1 shl 9)
             if (config.deviceCertificate) flags = flags or (1 shl 10)
             if (config.nativeProtection) flags = flags or (1 shl 11)
 
             val entries = if (config.antiTampering) integrityEntries else emptyList()
-            val dexEntries = if (config.dexIntegrityProtection) dexIntegrityEntries else emptyList()
             val plain = buildString {
                 appendLine(flags)
                 appendLine(coreLoaderClass.ifBlank { "NONE" })
                 appendLine(entries.size)
                 entries.forEach { appendLine(it) }
-                appendLine(dexEntries.size)
-                dexEntries.forEach { appendLine(it) }
                 if (config.nativeProtection && nativeSoDigests.isNotBlank()) {
                     appendLine("NATIVE:$nativeSoDigests")
                 }
@@ -1897,8 +1853,6 @@ class ApkProtectionProcessor(
                             val parts = line.split('|')
                             if (parts.size == 2) {
                                 lines[i] = "${sha256Hex(updatedDex)}|$entryName"
-                            } else if (parts.size == 4) {
-                                lines[i] = buildDexIntegrityLine(entryName, updatedDex)
                             }
                         }
                     }

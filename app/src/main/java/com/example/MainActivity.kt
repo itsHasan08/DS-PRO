@@ -8,6 +8,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
+import android.view.View
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -48,8 +51,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT),
+            statusBarStyle = SystemBarStyle.light(Color.WHITE, Color.WHITE),
+            navigationBarStyle = SystemBarStyle.light(Color.WHITE, Color.WHITE),
         )
         enforceLightSystemBars()
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
@@ -60,6 +63,11 @@ class MainActivity : ComponentActivity() {
             }
         }
         window.decorView.post { enforceLightSystemBars() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        enforceLightSystemBars()
     }
 
     override fun onResume() {
@@ -82,6 +90,21 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun enforceLightSystemBars() {
+        @Suppress("DEPRECATION")
+        window.clearFlags(
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS or
+                WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION,
+        )
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+        window.decorView.setBackgroundColor(Color.WHITE)
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = Color.WHITE
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = Color.WHITE
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.decorView.isForceDarkAllowed = false
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -90,9 +113,39 @@ class MainActivity : ComponentActivity() {
             }
             window.isNavigationBarContrastEnforced = false
         }
+
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = true
             isAppearanceLightNavigationBars = true
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(mask, mask)
+        } else {
+            @Suppress("DEPRECATION")
+            var vis = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            vis = vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = vis
+        }
+
+        applyMiuiLightStatusBar(true)
+    }
+
+    private fun applyMiuiLightStatusBar(darkIcons: Boolean) {
+        runCatching {
+            val layoutParamsClass = Class.forName("android.view.MiuiWindowManager\$LayoutParams")
+            val darkModeField = layoutParamsClass.getField("EXTRA_FLAG_STATUS_BAR_DARK_MODE")
+            val darkModeFlag = darkModeField.getInt(layoutParamsClass)
+            val setExtraFlags = window.javaClass.getMethod(
+                "setExtraFlags",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            )
+            setExtraFlags.invoke(window, if (darkIcons) darkModeFlag else 0, darkModeFlag)
         }
     }
 

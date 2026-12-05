@@ -26,6 +26,7 @@ public final class DsProComponentFactory extends AppComponentFactory {
             return super.instantiateClassLoader(cl, aInfo);
         }
         if (!DsProCoreLoader.isInitialized()) {
+            DsProNative.setFallbackNativeLibDir(aInfo.nativeLibraryDir);
             DsProCoreLoader.DecryptedBundle bundle = DsProCoreLoader.decryptAll(
                 aInfo.sourceDir,
                 aInfo.packageName,
@@ -43,9 +44,6 @@ public final class DsProComponentFactory extends AppComponentFactory {
                 resourceBridge
             );
             DsProCoreLoader.wipeBuffers(bundle.dexBuffers);
-            if (bundle.metadata.nativeEnabled || DsProNative.isLoaded()) {
-                DsProCoreLoader.eraseInMemoryDexHeadersIfArmed();
-            }
             ClassLoader hostShell = new DsProHostClassLoader(librarySearchPath, cl, memLoader);
 
             AppComponentFactory origFactory = null;

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -108,6 +109,9 @@ import java.util.Locale
 @Composable
 fun DsProTopBar(
     onInfoClick: () -> Unit,
+    showNativeZipButton: Boolean = false,
+    isImportingNativeZip: Boolean = false,
+    onImportNativeZipClick: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -157,40 +161,94 @@ fun DsProTopBar(
                     )
                 }
 
-                Box(
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Button,
-                            onClick = onInfoClick,
-                        )
-                        .padding(horizontal = 4.dp)
-                        .testTag("top_bar_info_button"),
-                    contentAlignment = Alignment.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = ProBlueTint,
-                        border = BorderStroke(1.dp, ProBlue.copy(alpha = 0.25f)),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    if (showNativeZipButton) {
+                        Box(
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    enabled = !isImportingNativeZip,
+                                    role = Role.Button,
+                                    onClick = onImportNativeZipClick,
+                                )
+                                .padding(horizontal = 4.dp)
+                                .testTag("top_bar_c_plus_zip_button"),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Info,
-                                contentDescription = "Developer & App Info",
-                                tint = ProBlueDark,
-                                modifier = Modifier.size(18.dp),
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = ProBlueTint,
+                                border = BorderStroke(1.dp, ProBlue.copy(alpha = 0.25f)),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    if (isImportingNativeZip) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = ProBlueDark,
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Outlined.UploadFile,
+                                            contentDescription = stringResource(R.string.cd_c_plus_zip),
+                                            tint = ProBlueDark,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                    Text(
+                                        text = stringResource(R.string.c_plus_zip_label),
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = ProBlueDark,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onClick = onInfoClick,
                             )
-                            Text(
-                                text = "Info",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                                color = ProBlueDark,
-                            )
+                            .padding(horizontal = 4.dp)
+                            .testTag("top_bar_info_button"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = ProBlueTint,
+                            border = BorderStroke(1.dp, ProBlue.copy(alpha = 0.25f)),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Info,
+                                    contentDescription = "Developer & App Info",
+                                    tint = ProBlueDark,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = "Info",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    color = ProBlueDark,
+                                )
+                            }
                         }
                     }
                 }
@@ -1089,9 +1147,11 @@ fun StatusPill(
     text: String,
     containerColor: Color,
     contentColor: Color,
+    modifier: Modifier = Modifier,
     icon: ImageVector? = null,
 ) {
     Surface(
+        modifier = modifier,
         shape = RoundedCornerShape(50),
         color = containerColor,
     ) {

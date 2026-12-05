@@ -9,6 +9,7 @@ import java.io.File;
 public final class DsProNative {
 
     private static volatile boolean loaded = false;
+    private static volatile String fallbackNativeLibDir = null;
 
     public static native int _na(int flags, String apkPath, int op);
 
@@ -20,8 +21,28 @@ public final class DsProNative {
         return loaded;
     }
 
+    static void setFallbackNativeLibDir(String dir) {
+        if (dir != null && !dir.isEmpty()) {
+            fallbackNativeLibDir = dir;
+        }
+    }
+
+    private static boolean tryProbeBound() {
+        try {
+            if (_nc(3) > 0) {
+                loaded = true;
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     static synchronized boolean tryLoad(String apkPath, Context context) {
         if (loaded) {
+            return true;
+        }
+        if (tryProbeBound()) {
             return true;
         }
         try {
@@ -29,19 +50,32 @@ public final class DsProNative {
             loaded = true;
             return true;
         } catch (Throwable ignored) {
+            if (tryProbeBound()) {
+                return true;
+            }
         }
+        String nativeDir = fallbackNativeLibDir;
         if (context != null) {
             try {
                 ApplicationInfo ai = context.getApplicationInfo();
-                if (ai != null && ai.nativeLibraryDir != null) {
-                    File f = new File(ai.nativeLibraryDir, "libdspro_native.so");
-                    if (f.isFile()) {
-                        System.load(f.getAbsolutePath());
-                        loaded = true;
-                        return true;
-                    }
+                if (ai != null && ai.nativeLibraryDir != null && !ai.nativeLibraryDir.isEmpty()) {
+                    nativeDir = ai.nativeLibraryDir;
                 }
             } catch (Throwable ignored) {
+            }
+        }
+        if (nativeDir != null && !nativeDir.isEmpty()) {
+            try {
+                File f = new File(nativeDir, "libdspro_native.so");
+                if (f.isFile()) {
+                    System.load(f.getAbsolutePath());
+                    loaded = true;
+                    return true;
+                }
+            } catch (Throwable ignored) {
+                if (tryProbeBound()) {
+                    return true;
+                }
             }
         }
         if (apkPath != null && !apkPath.isEmpty()) {
@@ -57,6 +91,9 @@ public final class DsProNative {
                             loaded = true;
                             return true;
                         } catch (Throwable ignored) {
+                            if (tryProbeBound()) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -79,6 +116,9 @@ public final class DsProNative {
                     }
                 }
             } catch (Throwable ignored) {
+                if (tryProbeBound()) {
+                    return true;
+                }
             }
         }
         return false;

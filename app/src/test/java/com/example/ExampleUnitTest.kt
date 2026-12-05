@@ -678,23 +678,24 @@ class ExampleUnitTest {
             antiScreenshot = true,
             antiTampering = true,
             antiDump = true,
-            dexIntegrityProtection = true,
+            apkVerify = true,
             assistEncrypt = true,
             deviceCertificate = true,
             dsProDexEncryption = true,
             stringEncryption = true,
-            controlFlowObfuscation = true,
+            nativeProtection = true,
             resourceEncryption = true,
             disableDebuggable = true,
             stripDexDebug = true,
-            nativeProtection = true,
         )
         assertEquals(8, allOn.activeCountFor(ProtectionSection.RUNTIME_GUARD))
         assertEquals(6, allOn.activeCountFor(ProtectionSection.BINARY_HARDENING))
-        assertEquals(15, allOn.activeToggleCount)
+        assertEquals(14, allOn.activeToggleCount)
         assertTrue(allOn.requiresRuntimeGuard)
         assertTrue(allOn.requiresGuardDex)
         assertTrue(allOn.requiresCoreDexContainer)
+        assertFalse(ProtectionConfig(apkVerify = true).requiresRuntimeGuard)
+        assertFalse(ProtectionConfig(apkVerify = true).requiresGuardDex)
         assertFalse(ProtectionConfig(assistEncrypt = true).requiresRuntimeGuard)
         assertTrue(ProtectionConfig(assistEncrypt = true).requiresGuardDex)
         assertTrue(ProtectionConfig(deviceCertificate = true).requiresRuntimeGuard)
@@ -790,32 +791,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `control flow obfuscation transforms nop and threads branches without touching switch payloads`() {
-        val rawDex = buildSyntheticDexWithControlFlow()
-        val (cfoDex, stats) = DexPatcher.obfuscateControlFlow(rawDex)
-
-        assertTrue(DexPatcher.isValidDex(cfoDex))
-        assertEquals(1, stats.methodsScanned)
-        assertTrue(stats.transformedUnits >= 2)
-
-        val buf = ByteBuffer.wrap(cfoDex).order(ByteOrder.LITTLE_ENDIAN)
-        val insnsOff = 160 + 16
-        // pc=0: nop (0x0000) -> goto +1 (0x0128)
-        assertEquals(0x0128, buf.getShort(insnsOff).toInt() and 0xFFFF)
-        // pc=1..2: if-eqz offset +3 (to pc=4 goto +2) -> threaded directly to pc=6 (+5 relative to pc=1)
-        assertEquals(5, buf.getShort(insnsOff + 2 * 2).toInt())
-        // pc=7..12 packed-switch-payload unchanged (0x0100 ident, 0x0000 inside payload untouched)
-        assertEquals(0x0100, buf.getShort(insnsOff + 7 * 2).toInt() and 0xFFFF)
-        assertEquals(0x0000, buf.getShort(insnsOff + 9 * 2).toInt() and 0xFFFF)
-
-        // Verify recomputed Adler32 matches bytes[12..end)
-        val headerAdler = buf.getInt(8).toLong() and 0xFFFFFFFFL
-        val computedAdler = Adler32().apply { update(cfoDex, 12, cfoDex.size - 12) }.value
-        assertEquals(computedAdler, headerAdler)
-    }
-
-    @Test
-    fun `dspro core string resource cfo and dex integrity encrypt and roundtrip cleanly`() {
+    fun `dspro core string resource and guard integrity encrypt and roundtrip cleanly`() {
         val tempDir = Files.createTempDirectory("dspro_core_test").toFile()
         try {
             val inputApk = File(tempDir, "sample.apk")
@@ -884,12 +860,11 @@ class ExampleUnitTest {
                 antiScreenshot = true,
                 antiTampering = true,
                 antiDump = true,
-                dexIntegrityProtection = true,
+                apkVerify = true,
                 assistEncrypt = true,
                 deviceCertificate = true,
                 dsProDexEncryption = true,
                 stringEncryption = true,
-                controlFlowObfuscation = true,
                 resourceEncryption = true,
                 disableDebuggable = true,
                 stripDexDebug = true,
@@ -915,8 +890,6 @@ class ExampleUnitTest {
             assertEquals(1, stats.encryptedStringsCount)
             assertEquals(2, stats.encryptedResourceCount)
             assertEquals(2, stats.encryptedAssistCount)
-            assertTrue(stats.cfoTransformedUnits >= 2)
-            assertEquals(2, stats.dexIntegrityCount)
             assertEquals("classes2.dex", stats.injectedGuardDexName)
             // manifest + arsc + lib + dspro_res.bin + dspro_core.bin + core classes.dex + guard classes2.dex = 7
             assertEquals(7, stats.integrityCount)
@@ -944,12 +917,12 @@ class ExampleUnitTest {
                 assertEquals("Z1", metaLines[5].trim()) // pre-encryption DEX compression enabled
                 assertEquals("1", metaLines[6].trim()) // strict pre-decrypt anti-dump enabled
                 assertEquals("S1", metaLines[7].trim()) // string encryption enabled
-                assertEquals(2, metaLines[8].trim().split(",").size) // 2 inner DEX SHA-256 digests
+                assertEquals("", metaLines[8].trim())
                 assertEquals("M1", metaLines[9].trim()) // pre-decrypt zero-delay anti-capture enabled
                 assertEquals(AxmlManifestPatcher.GUARD_PROVIDER_CLASS, metaLines[10].trim())
                 assertEquals(2, decryptedList.size)
                 assertArrayEquals(appDex1, decryptedList[0])
-                assertArrayEquals(DexPatcher.obfuscateControlFlow(appDex2).first, decryptedList[1])
+                assertArrayEquals(appDex2, decryptedList[1])
 
                 val guardBlob = outZip.getInputStream(
                     outZip.getEntry(ApkProtectionProcessor.guardConfigAssetPath("com.demo.app")),
@@ -959,14 +932,10 @@ class ExampleUnitTest {
                 assertFalse(rawText.contains("AndroidManifest.xml"))
 
                 val guardLines = decryptGuardPolicy(outZip, "com.demo.app")
-                // 1 + 16 + 32 + 64 + 256 + 512 + 1024 = 1905
-                assertEquals("1905", guardLines[0])
+                // 1 + 16 + 32 + 64 + 256 + 1024 = 1393
+                assertEquals("1393", guardLines[0])
                 assertEquals("com.dspro.core.DsProApplication", guardLines[1].trim())
                 assertEquals("7", guardLines[2])
-                val dexCountLine = guardLines[3 + 7]
-                assertEquals("2", dexCountLine)
-                val dexRow0 = guardLines[3 + 7 + 1]
-                assertTrue(dexRow0.endsWith("|classes.dex"))
 
                 val patchedManifest = outZip.getInputStream(outZip.getEntry("AndroidManifest.xml")).readBytes()
                 val (appName, factoryName) = AxmlManifestPatcher.inspectCoreForTest(patchedManifest)
@@ -1082,12 +1051,11 @@ class ExampleUnitTest {
                 antiScreenshot = true,
                 antiTampering = true,
                 antiDump = true,
-                dexIntegrityProtection = true,
+                apkVerify = true,
                 assistEncrypt = true,
                 deviceCertificate = true,
                 dsProDexEncryption = true,
                 stringEncryption = true,
-                controlFlowObfuscation = true,
                 resourceEncryption = true,
                 disableDebuggable = true,
                 stripDexDebug = true,
@@ -1107,10 +1075,8 @@ class ExampleUnitTest {
             assertTrue(stats.coreProtectionInjected)
             assertTrue(stats.encryptedDexCount >= 1)
             assertTrue(stats.encryptedStringsCount > 100)
-            assertTrue(stats.cfoTransformedUnits > 100)
             assertTrue(stats.dexDebugItemsCleared > 0)
             assertTrue(stats.integrityCount > 0)
-            assertEquals(2, stats.dexIntegrityCount)
             assertTrue(stats.protectionIdentifierEmbedded)
 
             val (valid, msg) = ApkProtectionProcessor.verifyOutputApk(outApk)
@@ -1366,7 +1332,6 @@ class ExampleUnitTest {
                 outputFile = outApk,
                 analysis = sampleApk(inputApk.absolutePath).copy(packageName = "com.clean.app"),
                 config = ProtectionConfig(
-                    controlFlowObfuscation = true,
                     disableDebuggable = true,
                     stripDexDebug = true,
                 ),
@@ -1524,7 +1489,6 @@ class ExampleUnitTest {
                 ProtectionConfig(antiScreenshot = true) to "32",
                 ProtectionConfig(antiTampering = true) to "64",
                 ProtectionConfig(antiDump = true) to "256",
-                ProtectionConfig(dexIntegrityProtection = true) to "512",
                 ProtectionConfig(deviceCertificate = true) to "1024",
             )
 
@@ -1599,7 +1563,7 @@ class ExampleUnitTest {
             ProtectionConfig(antiScreenshot = true) to Pair(true, true),
             ProtectionConfig(antiTampering = true) to Pair(true, true),
             ProtectionConfig(antiDump = true) to Pair(true, true),
-            ProtectionConfig(dexIntegrityProtection = true) to Pair(true, true),
+            ProtectionConfig(apkVerify = true) to Pair(false, false),
             ProtectionConfig(deviceCertificate = true) to Pair(true, true),
             ProtectionConfig(assistEncrypt = true) to Pair(false, true),
         )
@@ -1616,7 +1580,7 @@ class ExampleUnitTest {
         val lowerCases = listOf(
             Triple(ProtectionConfig(dsProDexEncryption = true), false, true),
             Triple(ProtectionConfig(stringEncryption = true), false, true),
-            Triple(ProtectionConfig(controlFlowObfuscation = true), false, false),
+            Triple(ProtectionConfig(nativeProtection = true), true, false),
             Triple(ProtectionConfig(resourceEncryption = true), true, false),
             Triple(ProtectionConfig(disableDebuggable = true), false, false),
             Triple(ProtectionConfig(stripDexDebug = true), false, false),
@@ -2294,7 +2258,6 @@ class ExampleUnitTest {
                     antiTampering = true,
                     dsProDexEncryption = true,
                     stringEncryption = true,
-                    controlFlowObfuscation = true,
                     resourceEncryption = true,
                     disableDebuggable = true,
                     stripDexDebug = true,
@@ -2491,10 +2454,9 @@ class ExampleUnitTest {
                 detectDebugger = true,
                 antiTampering = true,
                 antiDump = true,
-                dexIntegrityProtection = true,
+                apkVerify = true,
                 dsProDexEncryption = true,
                 stringEncryption = true,
-                controlFlowObfuscation = true,
                 resourceEncryption = true,
                 disableDebuggable = true,
                 stripDexDebug = true,
@@ -2811,7 +2773,6 @@ class ExampleUnitTest {
                 config = ProtectionConfig(
                     detectRoot = true,
                     antiTampering = true,
-                    dexIntegrityProtection = true,
                     disableDebuggable = true,
                 ),
                 guardDexBytes = realGuardDex,
@@ -2934,90 +2895,6 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `control flow obfuscation inverts conditional branch polarity and flips trampoline when safe`() {
-        val totalSize = 512
-        val bytes = ByteArray(totalSize)
-        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-
-        System.arraycopy("dex\n035\u0000".toByteArray(Charsets.US_ASCII), 0, bytes, 0, 8)
-        buf.putInt(32, totalSize)
-        buf.putInt(36, 112)
-        buf.putInt(40, 0x12345678)
-
-        val classDefsOff = 112
-        buf.putInt(96, 1)
-        buf.putInt(100, classDefsOff)
-        buf.putInt(classDefsOff + 16, -1)
-        val classDataOff = 144
-        buf.putInt(classDefsOff + 24, classDataOff)
-
-        val codeOff = 160
-        bytes[144] = 0
-        bytes[145] = 0
-        bytes[146] = 1
-        bytes[147] = 0
-        bytes[148] = 1
-        bytes[149] = 1
-        bytes[150] = (0x80 or (codeOff and 0x7F)).toByte()
-        bytes[151] = (codeOff shr 7).toByte()
-
-        // Method layout:
-        // pc=0..1: if-eqz v0, +3 (jumps to pc=3 when v0==0; falls to pc=2)
-        // pc=2:    goto +2        (jumps to pc=4 when v0!=0; safe to flip because pc=2 is NOT a branch target)
-        // pc=3:    return-void    (target when v0==0)
-        // pc=4:    goto +2        (jumps to pc=6 -> return-void)
-        // pc=5:    if-eqz v1, +3  (jumps to pc=8 when v1==0)
-        // pc=6:    return-void
-        // pc=7:    goto +2        (pc=7 is right after return-void, wait: pc=8 is target; let's add a second protected trampoline!)
-        // Actually keep a clean second branch where pc=7 is ALSO a jump target so Pass 3B must leave it alone:
-        // pc=0..1: if-eqz v0, +3 -> pc=3
-        // pc=2:    goto +2        -> pc=4
-        // pc=3:    return-void
-        // pc=4:    goto +3        -> pc=7 (targets the goto below!)
-        // pc=5..6: if-eqz v0, +3 -> pc=8
-        // pc=7:    goto -4        -> pc=3 (UNSAFE to invert pc=5..6 because pc=7 is targeted by pc=4!)
-        // pc=8:    return-void
-        val insns = shortArrayOf(
-            0x0038.toShort(), // 0: if-eqz v0
-            0x0003.toShort(), // 1: +3 -> pc=3
-            0x0228.toShort(), // 2: goto +2 -> pc=4
-            0x000e.toShort(), // 3: return-void
-            0x0328.toShort(), // 4: goto +3 -> pc=7
-            0x0038.toShort(), // 5: if-eqz v0
-            0x0003.toShort(), // 6: +3 -> pc=8
-            0xFC28.toShort(), // 7: goto -4 -> pc=3 (protected because pc=4 jumps to pc=7)
-            0x000e.toShort(), // 8: return-void
-        )
-        buf.putInt(codeOff + 12, insns.size)
-        for (i in insns.indices) {
-            buf.putShort(codeOff + 16 + i * 2, insns[i])
-        }
-        DexPatcher.recomputeDexChecksums(bytes)
-
-        val (cfoDex, stats) = DexPatcher.obfuscateControlFlow(bytes)
-        assertTrue(DexPatcher.isValidDex(cfoDex))
-        assertTrue(stats.transformedUnits >= 2)
-
-        val outBuf = ByteBuffer.wrap(cfoDex).order(ByteOrder.LITTLE_ENDIAN)
-        val insnsOff = codeOff + 16
-        // pc=0..1 flipped to if-nez (0x0039) jumping directly to pc=4 (and Pass 3C threads pc=4 -> pc=7 -> pc=3!)
-        val op0 = outBuf.getShort(insnsOff + 0 * 2).toInt() and 0xFF
-        val rel0 = outBuf.getShort(insnsOff + 1 * 2).toInt()
-        val trampolineAt2 = outBuf.getShort(insnsOff + 2 * 2).toInt() and 0xFFFF
-        assertEquals(0x39, op0)
-        // False path from pc=0 went to pc=2 -> pc=4 -> pc=7 -> pc=3 (rel = +3 or threaded rel = +3 depending on Pass 3C):
-        assertTrue("Inverted branch must target false path (+4 or threaded +3/+7), got $rel0", rel0 == 4 || rel0 == 7 || rel0 == 3)
-        // Trampoline at pc=2 flipped to goto +1 (0x0128) falling into pc=3
-        assertEquals(0x0128, trampolineAt2)
-
-        // pc=5..6 MUST remain un-inverted (still if-eqz = 0x38) because pc=7 was an explicit jump target from pc=4
-        val op5 = outBuf.getShort(insnsOff + 5 * 2).toInt() and 0xFF
-        val trampolineAt7 = outBuf.getShort(insnsOff + 7 * 2).toInt() and 0xFFFF
-        assertEquals(0x38, op5)
-        assertEquals(0xFC28, trampolineAt7)
-    }
-
-    @Test
     fun `guard-only protection binds _b hook across multiple entry classes in multi-class apk`() {
         val tempDir = Files.createTempDirectory("dspro_multi_entry_guard_test").toFile()
         try {
@@ -3044,20 +2921,21 @@ class ExampleUnitTest {
             assertTrue(stats.guardProviderInjected)
             assertTrue(ApkProtectionProcessor.verifyOutputApk(outApk).first)
 
-            // Also verify direct DexPatcher.bindEntryToGuard binds ALL candidate classes present in a DEX
+            // Also verify direct DexPatcher.bindEntryToGuard binds a real DEX entry class cleanly and is idempotent
             ZipFile(realApk).use { inZip ->
                 val rawManifest = inZip.getInputStream(inZip.getEntry("AndroidManifest.xml")).readBytes()
-                val candidates = AxmlManifestPatcher.extractEntryClassCandidates(rawManifest)
+                val candidates = AxmlManifestPatcher.extractEntryClassCandidates(rawManifest).distinct()
                 assertTrue(candidates.size >= 2)
+
+                val guardDesc = "L${AxmlManifestPatcher.GUARD_PROVIDER_CLASS.replace('.', '/')};"
                 val appDexBytes = inZip.entries().asSequence()
                     .filter { it.name.matches(Regex("""classes\d*\.dex""")) }
                     .map { inZip.getInputStream(it).use { s -> s.readBytes() } }
-                    .first { dex -> candidates.count { cand -> DexPatcher.containsAsciiMarker(dex, cand) } >= 2 }
+                    .first { dex -> DexPatcher.bindEntryToGuard(dex, candidates, guardDesc, "_b").second }
 
-                val guardDesc = "L${AxmlManifestPatcher.GUARD_PROVIDER_CLASS.replace('.', '/')};"
                 val (boundAllDex, ok) = DexPatcher.bindEntryToGuard(
                     dexBytes = appDexBytes,
-                    targetClassDescriptors = candidates.distinct(),
+                    targetClassDescriptors = candidates,
                     guardClassDescriptor = guardDesc,
                     bootMethodName = "_b",
                 )
@@ -3230,7 +3108,6 @@ class ExampleUnitTest {
                 sourceFile = packZip,
                 sourceLabel = "dspro-native-pack.zip",
                 expectedSha256 = zipSha,
-                downloadUrl = "https://example.com/dspro-native-pack.zip",
             )
             assertTrue(status.isInstalled)
             assertEquals(listOf("arm64-v8a", "armeabi-v7a"), status.abis)
@@ -3458,7 +3335,129 @@ class ExampleUnitTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun `native shield core subflags match config and guard only policy excludes unrequested anti dump`() {
+        val tempDir = Files.createTempDirectory("dspro_native_subflags_test").toFile()
+        try {
+            val rawManifest = AxmlManifestPatcher.buildMinimalManifestForTest("com.native.subflags", debuggable = false, allowBackup = true)
+            val appDex = buildSyntheticDexWithStrings(secretLiteral = "https://subflag.test/v1")
+            val guardDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/guard/DsProGuardProvider;")
+            val coreDex = buildSyntheticDex(withDebugInfo = false, descriptor = "Lcom/dspro/core/DsProApplication;")
+            val soArm64 = buildSyntheticNativeSo(183, seedByte = 0x77)
+
+            val apk = File(tempDir, "in.apk")
+            ZipOutputStream(FileOutputStream(apk)).use { zip ->
+                zip.putNextEntry(ZipEntry("AndroidManifest.xml"))
+                zip.write(rawManifest)
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("classes.dex"))
+                zip.write(appDex)
+                zip.closeEntry()
+            }
+
+            // Core + Native only (no detectDebugger / detectRoot / antiDump): subflags line == 0
+            val coreNativeOut = File(tempDir, "core_native.apk")
+            ApkProtectionProcessor.transformApkArchive(
+                inputFile = apk,
+                outputFile = coreNativeOut,
+                analysis = sampleApk(apk.absolutePath).copy(packageName = "com.native.subflags"),
+                config = ProtectionConfig(dsProDexEncryption = true, nativeProtection = true),
+                guardDexBytes = guardDex,
+                coreDexBytes = coreDex,
+                nativeBinaries = mapOf("arm64-v8a" to soArm64),
+            )
+            ZipFile(coreNativeOut).use { outZip ->
+                val (metaLines, decrypted) = decryptCorePayloads(outZip, "com.native.subflags")
+                assertEquals(1, decrypted.size)
+                assertTrue(metaLines.size >= 14)
+                assertEquals("N1", metaLines[11].trim())
+                assertEquals("0", metaLines[13].trim())
+
+                val guardLines = decryptGuardPolicy(outZip, "com.native.subflags")
+                val guardFlags = guardLines[0].trim().toInt()
+                assertTrue((guardFlags and (1 shl 11)) != 0)
+                assertEquals(0, guardFlags and (1 shl 8))
+                assertEquals(0, guardFlags and (1 shl 4))
+                assertEquals(0, guardFlags and 1)
+            }
+
+            // Core + Native + detectRoot + detectDebugger: subflags line == 17
+            val coreSubOut = File(tempDir, "core_sub.apk")
+            ApkProtectionProcessor.transformApkArchive(
+                inputFile = apk,
+                outputFile = coreSubOut,
+                analysis = sampleApk(apk.absolutePath).copy(packageName = "com.native.subflags"),
+                config = ProtectionConfig(
+                    dsProDexEncryption = true,
+                    nativeProtection = true,
+                    detectRoot = true,
+                    detectDebugger = true,
+                ),
+                guardDexBytes = guardDex,
+                coreDexBytes = coreDex,
+                nativeBinaries = mapOf("arm64-v8a" to soArm64),
+            )
+            ZipFile(coreSubOut).use { outZip ->
+                val (metaLines, _) = decryptCorePayloads(outZip, "com.native.subflags")
+                assertTrue(metaLines.size >= 14)
+                assertEquals("17", metaLines[13].trim())
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `native cpp engine exports dual class jni symbols and uses safe memory probing`() {
+        val candidates = listOf(
+            File("native/src/dspro_native.cpp"),
+            File("../native/src/dspro_native.cpp"),
+        )
+        val cppFile = candidates.firstOrNull { it.isFile }
+        assertNotNull("native/src/dspro_native.cpp should exist", cppFile)
+        val cpp = cppFile!!.readText(Charsets.UTF_8)
+        listOf(
+            "Java_com_dspro_core_DsProNative__1na",
+            "Java_com_dspro_core_DsProNative__1nb",
+            "Java_com_dspro_core_DsProNative__1nc",
+            "Java_com_dspro_guard_DsProGuardNative__1na",
+            "Java_com_dspro_guard_DsProGuardNative__1nb",
+            "Java_com_dspro_guard_DsProGuardNative__1nc",
+            "safeReadMemory",
+            "pipe2(pipeFds, O_CLOEXEC)",
+        ).forEach { required ->
+            assertTrue("Missing expected symbol/guard: $required", cpp.contains(required))
+        }
+        assertFalse("eraseInMemoryDexHeaders must not zero header_size (36..40)", cpp.contains("memset(rwPtr + 36, 0, 4)"))
+    }
+
+    @Test
+    fun `ui and manifest reflect C+ Guard rename, C+ZIP import flow, and removed online download`() {
+        val manifest = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertFalse("INTERNET permission must be removed", manifest.contains("android.permission.INTERNET"))
+
+        val mainScreen = listOf(
+            File("src/main/java/com/example/ui/screens/MainScreen.kt"),
+            File("app/src/main/java/com/example/ui/screens/MainScreen.kt"),
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(mainScreen.contains("""title = "C+ Guard""""))
+        assertTrue(mainScreen.contains("apk_card_c_plus_badge"))
+        assertFalse(mainScreen.contains("NativeEngineSectionCard"))
+        assertFalse(mainScreen.contains("NativePackDownloadDialog"))
+        assertFalse(mainScreen.contains("Native C++ Shield"))
+
+        val topBar = listOf(
+            File("src/main/java/com/example/ui/components/DsProComponents.kt"),
+            File("app/src/main/java/com/example/ui/components/DsProComponents.kt"),
+        ).first { it.isFile }.readText(Charsets.UTF_8)
+        assertTrue(topBar.contains("top_bar_c_plus_zip_button"))
+    }
 }
+
 
 
 

@@ -50,9 +50,6 @@ data class DsProUiState(
     val toastEvent: ToastEvent? = null,
     val nativePackStatus: NativePackStatus = NativePackStatus(),
     val isImportingNativePack: Boolean = false,
-    val isDownloadingNativePack: Boolean = false,
-    val nativeDownloadProgress: Int = 0,
-    val nativeDownloadDetail: String? = null,
     val nativePackError: String? = null,
 ) {
     val hasActiveProtection: Boolean
@@ -76,7 +73,6 @@ class MainViewModel(
     private val _uiState = MutableStateFlow(DsProUiState())
     val uiState: StateFlow<DsProUiState> = _uiState.asStateFlow()
     private var apkLoadJob: Job? = null
-    private var nativeDownloadJob: Job? = null
     private var toastSequence: Long = 1L
 
     init {
@@ -144,7 +140,7 @@ class MainViewModel(
         if (enabled && !state.nativePackStatus.isInstalled) {
             _uiState.update {
                 it.copy(
-                    toastEvent = nextToast("Import or download the Native C++ Engine (.so) pack first."),
+                    toastEvent = nextToast("Import C+ZIP (.zip/.so) pack first."),
                 )
             }
             return
@@ -155,7 +151,7 @@ class MainViewModel(
     fun importNativePack(uri: Uri) {
         val repo = nativePackRepository ?: return
         val cur = _uiState.value
-        if (cur.isProcessing || cur.isImportingNativePack || cur.isDownloadingNativePack) return
+        if (cur.isProcessing || cur.isImportingNativePack) return
 
         viewModelScope.launch {
             _uiState.update {
@@ -171,13 +167,13 @@ class MainViewModel(
                             isImportingNativePack = false,
                             nativePackStatus = status,
                             nativePackError = null,
-                            toastEvent = nextToast("Native C++ Engine installed (${status.abis.joinToString(", ")})"),
+                            toastEvent = nextToast("C+ Guard pack installed (${status.abis.joinToString(", ")})"),
                         )
                     }
                 }
                 .onFailure { err ->
                     if (err is CancellationException) throw err
-                    val msg = err.message ?: "Failed to import native .so pack."
+                    val msg = err.message ?: "Failed to import C+ZIP pack."
                     _uiState.update {
                         it.copy(
                             isImportingNativePack = false,
@@ -186,73 +182,6 @@ class MainViewModel(
                         )
                     }
                 }
-        }
-    }
-
-    fun downloadNativePack(url: String, expectedSha256: String? = null) {
-        val repo = nativePackRepository ?: return
-        val cur = _uiState.value
-        if (cur.isProcessing || cur.isImportingNativePack || cur.isDownloadingNativePack) return
-
-        nativeDownloadJob?.cancel()
-        nativeDownloadJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isDownloadingNativePack = true,
-                    nativeDownloadProgress = 0,
-                    nativeDownloadDetail = "Starting HTTPS download...",
-                    nativePackError = null,
-                )
-            }
-            repo.downloadFromUrl(
-                rawUrl = url,
-                expectedSha256 = expectedSha256,
-            ) { pct, detail ->
-                _uiState.update {
-                    it.copy(
-                        nativeDownloadProgress = pct,
-                        nativeDownloadDetail = detail,
-                    )
-                }
-            }.onSuccess { status ->
-                _uiState.update {
-                    it.copy(
-                        isDownloadingNativePack = false,
-                        nativeDownloadProgress = 100,
-                        nativeDownloadDetail = null,
-                        nativePackStatus = status,
-                        nativePackError = null,
-                        toastEvent = nextToast("Native C++ Engine downloaded (${status.abis.joinToString(", ")})"),
-                    )
-                }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                val msg = err.message ?: "Native pack download failed."
-                _uiState.update {
-                    it.copy(
-                        isDownloadingNativePack = false,
-                        nativeDownloadProgress = 0,
-                        nativeDownloadDetail = null,
-                        nativePackError = msg,
-                        toastEvent = nextToast(msg),
-                    )
-                }
-            }
-        }
-    }
-
-    fun clearNativePack() {
-        val repo = nativePackRepository ?: return
-        val cur = _uiState.value
-        if (cur.isProcessing || cur.isImportingNativePack || cur.isDownloadingNativePack) return
-        val status = repo.clearPack()
-        _uiState.update {
-            it.copy(
-                nativePackStatus = status,
-                nativePackError = null,
-                config = it.config.copy(nativeProtection = false),
-                toastEvent = nextToast("Native C++ Engine removed."),
-            )
         }
     }
 

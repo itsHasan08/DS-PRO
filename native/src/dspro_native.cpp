@@ -1,5 +1,6 @@
 #include <jni.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -23,6 +24,7 @@ constexpr int kFlagRoot = 1;
 constexpr int kFlagDebugger = 1 << 4;
 constexpr int kFlagModifiedGuard = 1 << 6;
 constexpr int kFlagAntiDump = 1 << 8;
+constexpr int kFlagNativeProtection = 1 << 11;
 
 // 32-byte native armor key split + XOR-masked in .rodata so raw strings never expose it cleanly.
 // Unmasked runtime bytes MUST match ApkProtectionProcessor.NATIVE_ARMOR_KEY.
@@ -109,7 +111,8 @@ bool parseTracerPidNonZero(const char* statusText) {
     if (st) {
         st += 6;
         while (*st == ' ' || *st == '\t') ++st;
-        if (*st == 't' || *st == 'T') return true;
+        // Lowercase 't' is tracing stop (ptrace); avoid uppercase 'T' (SIGSTOP/freezer).
+        if (*st == 't') return true;
     }
     return false;
 }
@@ -145,41 +148,52 @@ bool checkMapsForThreats(int flags) {
     int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
-    // Runtime-decoded signatures (XOR 0x73) to hide scanner tokens from static ELF strings
-    static const uint8_t sFrida[] = {'f'^0x73, ('r'^0x73^13), ('i'^0x73^26), ('d'^0x73^39), ('a'^0x73^52)};
-    static const uint8_t sGadget[] = {'g'^0x73, ('a'^0x73^13), ('d'^0x73^26), ('g'^0x73^39), ('e'^0x73^52), ('t'^0x73^65)};
-    static const uint8_t sXposed[] = {'x'^0x73, ('p'^0x73^13), ('o'^0x73^26), ('s'^0x73^39), ('e'^0x73^52), ('d'^0x73^65)};
+    // Runtime-decoded precise signatures (XOR 0x73) avoiding substring collisions (e.g. "friday", "exposed").
+    static const uint8_t sFridaAgent[] = {'f'^0x73, ('r'^0x73^13), ('i'^0x73^26), ('d'^0x73^39), ('a'^0x73^52), ('-'^0x73^65), ('a'^0x73^78), ('g'^0x73^91), ('e'^0x73^104), ('n'^0x73^117), ('t'^0x73^130)};
+    static const uint8_t sFridaServer[] = {'f'^0x73, ('r'^0x73^13), ('i'^0x73^26), ('d'^0x73^39), ('a'^0x73^52), ('-'^0x73^65), ('s'^0x73^78), ('e'^0x73^91), ('r'^0x73^104), ('v'^0x73^117), ('e'^0x73^130), ('r'^0x73^143)};
+    static const uint8_t sLibFrida[] = {'l'^0x73, ('i'^0x73^13), ('b'^0x73^26), ('f'^0x73^39), ('r'^0x73^52), ('i'^0x73^65), ('d'^0x73^78), ('a'^0x73^91)};
+    static const uint8_t sLibGadget[] = {'l'^0x73, ('i'^0x73^13), ('b'^0x73^26), ('g'^0x73^39), ('a'^0x73^52), ('d'^0x73^65), ('g'^0x73^78), ('e'^0x73^91), ('t'^0x73^104)};
+    static const uint8_t sFridaGadget[] = {'f'^0x73, ('r'^0x73^13), ('i'^0x73^26), ('d'^0x73^39), ('a'^0x73^52), ('-'^0x73^65), ('g'^0x73^78), ('a'^0x73^91), ('d'^0x73^104), ('g'^0x73^117), ('e'^0x73^130), ('t'^0x73^143)};
+    static const uint8_t sLsposed[] = {'l'^0x73, ('s'^0x73^13), ('p'^0x73^26), ('o'^0x73^39), ('s'^0x73^52), ('e'^0x73^65), ('d'^0x73^78)};
+    static const uint8_t sEdxposed[] = {'e'^0x73, ('d'^0x73^13), ('x'^0x73^26), ('p'^0x73^39), ('o'^0x73^52), ('s'^0x73^65), ('e'^0x73^78), ('d'^0x73^91)};
+    static const uint8_t sLibXposed[] = {'l'^0x73, ('i'^0x73^13), ('b'^0x73^26), ('x'^0x73^39), ('p'^0x73^52), ('o'^0x73^65), ('s'^0x73^78), ('e'^0x73^91), ('d'^0x73^104)};
+    static const uint8_t sXposedBridge[] = {'x'^0x73, ('p'^0x73^13), ('o'^0x73^26), ('s'^0x73^39), ('e'^0x73^52), ('d'^0x73^65), ('b'^0x73^78), ('r'^0x73^91), ('i'^0x73^104), ('d'^0x73^117), ('g'^0x73^130), ('e'^0x73^143)};
     static const uint8_t sLspatch[] = {'l'^0x73, ('s'^0x73^13), ('p'^0x73^26), ('a'^0x73^39), ('t'^0x73^52), ('c'^0x73^65), ('h'^0x73^78)};
     static const uint8_t sLsplant[] = {'l'^0x73, ('s'^0x73^13), ('p'^0x73^26), ('l'^0x73^39), ('a'^0x73^52), ('n'^0x73^65), ('t'^0x73^78)};
     static const uint8_t sDexdump[] = {'d'^0x73, ('e'^0x73^13), ('x'^0x73^26), ('d'^0x73^39), ('u'^0x73^52), ('m'^0x73^65), ('p'^0x73^78)};
     static const uint8_t sBlackdex[] = {'b'^0x73, ('l'^0x73^13), ('a'^0x73^26), ('c'^0x73^39), ('k'^0x73^52), ('d'^0x73^65), ('e'^0x73^78), ('x'^0x73^91)};
-    static const uint8_t sShadow[] = {'s'^0x73, ('h'^0x73^13), ('a'^0x73^26), ('d'^0x73^39), ('o'^0x73^52), ('w'^0x73^65), ('h'^0x73^78), ('o'^0x73^91), ('o'^0x73^104), ('k'^0x73^117)};
     static const uint8_t sYoupk[] = {'y'^0x73, ('o'^0x73^13), ('u'^0x73^26), ('p'^0x73^39), ('k'^0x73^52)};
     static const uint8_t sFart[] = {'l'^0x73, ('i'^0x73^13), ('b'^0x73^26), ('f'^0x73^39), ('a'^0x73^52), ('r'^0x73^65), ('t'^0x73^78)};
     static const uint8_t sZygisk[] = {'z'^0x73, ('y'^0x73^13), ('g'^0x73^26), ('i'^0x73^39), ('s'^0x73^52), ('k'^0x73^65)};
     static const uint8_t sShamiko[] = {'s'^0x73, ('h'^0x73^13), ('a'^0x73^26), ('m'^0x73^39), ('i'^0x73^52), ('k'^0x73^65), ('o'^0x73^78)};
     static const uint8_t sMagisk[] = {'m'^0x73, ('a'^0x73^13), ('g'^0x73^26), ('i'^0x73^39), ('s'^0x73^52), ('k'^0x73^65)};
-    static const uint8_t sSubstrate[] = {'s'^0x73, ('u'^0x73^13), ('b'^0x73^26), ('s'^0x73^39), ('t'^0x73^52), ('r'^0x73^65), ('a'^0x73^78), ('t'^0x73^91), ('e'^0x73^104)};
+    static const uint8_t sLibSubstrate[] = {'l'^0x73, ('i'^0x73^13), ('b'^0x73^26), ('s'^0x73^39), ('u'^0x73^52), ('b'^0x73^65), ('s'^0x73^78), ('t'^0x73^91), ('r'^0x73^104), ('a'^0x73^117), ('t'^0x73^130), ('e'^0x73^143)};
 
-    char tFrida[16], tGadget[16], tXposed[16], tLspatch[16], tLsplant[16];
-    char tDexdump[16], tBlackdex[16], tShadow[16], tYoupk[16], tFart[16];
-    char tZygisk[16], tShamiko[16], tMagisk[16], tSubstrate[16];
-    decodeObfStr(sFrida, sizeof(sFrida), 0x73, tFrida);
-    decodeObfStr(sGadget, sizeof(sGadget), 0x73, tGadget);
-    decodeObfStr(sXposed, sizeof(sXposed), 0x73, tXposed);
+    char tFridaAgent[16], tFridaServer[16], tLibFrida[16], tLibGadget[16], tFridaGadget[16];
+    char tLsposed[16], tEdxposed[16], tLibXposed[16], tXposedBridge[16];
+    char tLspatch[16], tLsplant[16], tDexdump[16], tBlackdex[16], tYoupk[16], tFart[16];
+    char tZygisk[16], tShamiko[16], tMagisk[16], tLibSubstrate[16];
+    decodeObfStr(sFridaAgent, sizeof(sFridaAgent), 0x73, tFridaAgent);
+    decodeObfStr(sFridaServer, sizeof(sFridaServer), 0x73, tFridaServer);
+    decodeObfStr(sLibFrida, sizeof(sLibFrida), 0x73, tLibFrida);
+    decodeObfStr(sLibGadget, sizeof(sLibGadget), 0x73, tLibGadget);
+    decodeObfStr(sFridaGadget, sizeof(sFridaGadget), 0x73, tFridaGadget);
+    decodeObfStr(sLsposed, sizeof(sLsposed), 0x73, tLsposed);
+    decodeObfStr(sEdxposed, sizeof(sEdxposed), 0x73, tEdxposed);
+    decodeObfStr(sLibXposed, sizeof(sLibXposed), 0x73, tLibXposed);
+    decodeObfStr(sXposedBridge, sizeof(sXposedBridge), 0x73, tXposedBridge);
     decodeObfStr(sLspatch, sizeof(sLspatch), 0x73, tLspatch);
     decodeObfStr(sLsplant, sizeof(sLsplant), 0x73, tLsplant);
     decodeObfStr(sDexdump, sizeof(sDexdump), 0x73, tDexdump);
     decodeObfStr(sBlackdex, sizeof(sBlackdex), 0x73, tBlackdex);
-    decodeObfStr(sShadow, sizeof(sShadow), 0x73, tShadow);
     decodeObfStr(sYoupk, sizeof(sYoupk), 0x73, tYoupk);
     decodeObfStr(sFart, sizeof(sFart), 0x73, tFart);
     decodeObfStr(sZygisk, sizeof(sZygisk), 0x73, tZygisk);
     decodeObfStr(sShamiko, sizeof(sShamiko), 0x73, tShamiko);
     decodeObfStr(sMagisk, sizeof(sMagisk), 0x73, tMagisk);
-    decodeObfStr(sSubstrate, sizeof(sSubstrate), 0x73, tSubstrate);
+    decodeObfStr(sLibSubstrate, sizeof(sLibSubstrate), 0x73, tLibSubstrate);
 
-    bool checkHooks = (flags & (kFlagAntiDump | kFlagModifiedGuard | kFlagDebugger)) != 0;
+    bool checkHooks = (flags & (kFlagAntiDump | kFlagModifiedGuard | kFlagDebugger | kFlagNativeProtection)) != 0;
     bool checkRoot = (flags & kFlagRoot) != 0;
 
     std::string carry;
@@ -195,25 +209,28 @@ bool checkMapsForThreats(int flags) {
             carry[nl] = '\0';
             const char* line = carry.c_str() + start;
             if (checkHooks && (
-                    containsIgnoreCase(line, tFrida) ||
-                    containsIgnoreCase(line, tGadget) ||
-                    containsIgnoreCase(line, tXposed) ||
+                    containsIgnoreCase(line, tFridaAgent) ||
+                    containsIgnoreCase(line, tFridaServer) ||
+                    containsIgnoreCase(line, tLibFrida) ||
+                    containsIgnoreCase(line, tLibGadget) ||
+                    containsIgnoreCase(line, tFridaGadget) ||
+                    containsIgnoreCase(line, "re.frida") ||
+                    containsIgnoreCase(line, "memfd:frida") ||
+                    containsIgnoreCase(line, tLsposed) ||
+                    containsIgnoreCase(line, tEdxposed) ||
+                    containsIgnoreCase(line, tLibXposed) ||
+                    containsIgnoreCase(line, tXposedBridge) ||
                     containsIgnoreCase(line, tLspatch) ||
                     containsIgnoreCase(line, tLsplant) ||
                     containsIgnoreCase(line, tDexdump) ||
                     containsIgnoreCase(line, tBlackdex) ||
-                    containsIgnoreCase(line, tShadow) ||
                     containsIgnoreCase(line, tYoupk) ||
                     containsIgnoreCase(line, tFart) ||
-                    containsIgnoreCase(line, tSubstrate))) {
-                threat = true;
-                break;
-            }
-            if (checkHooks && containsIgnoreCase(line, tShamiko)) {
-                threat = true;
-                break;
-            }
-            if (checkHooks && (containsIgnoreCase(line, "memfd:zygisk") || containsIgnoreCase(line, "memfd:lspatch"))) {
+                    containsIgnoreCase(line, tLibSubstrate) ||
+                    containsIgnoreCase(line, tShamiko) ||
+                    containsIgnoreCase(line, "memfd:zygisk") ||
+                    containsIgnoreCase(line, "memfd:lspatch") ||
+                    (containsIgnoreCase(line, "/data/local/tmp/") && containsIgnoreCase(line, ".so")))) {
                 threat = true;
                 break;
             }
@@ -277,28 +294,85 @@ bool checkTcpDumpPorts(int flags) {
     return false;
 }
 
-bool isCandidateDexAnonymousMap(const char* perms, const char* path) {
-    if (perms[0] != 'r') return false;
-    if (perms[3] != 'p') return false;
-    if (path == nullptr || path[0] == '\0') return true;
-    if (strncmp(path, "[anon:", 6) == 0) {
-        // Skip ART stack/mark/zygote spaces unrelated to DexFile maps
-        if (strstr(path, "stack") != nullptr || strstr(path, "Signal") != nullptr) return false;
+bool isCandidateDexAnonymousMap(const char* perms, unsigned long offset, const char* path) {
+    if (perms[0] != 'r' || perms[2] != '-' || perms[3] != 'p') {
+        // Strictly scan non-executable private readable mappings (never touch r-xp/rwxp code pages).
+        return false;
+    }
+    if (path == nullptr || path[0] == '\0') {
+        // Only inspect read-only zero-offset unnamed private maps safely.
+        return perms[1] == '-' && offset == 0;
+    }
+    if (strncmp(path, "/memfd:", 7) == 0) {
+        if (strstr(path, "jit-cache") != nullptr ||
+            strstr(path, "dalvik-jit") != nullptr ||
+            strstr(path, "boot") != nullptr ||
+            strstr(path, "gralloc") != nullptr ||
+            strstr(path, "ashmem") != nullptr ||
+            strstr(path, "webview") != nullptr ||
+            strstr(path, "chrome") != nullptr) {
+            return false;
+        }
         return true;
     }
-    if (strncmp(path, "/dev/ashmem/", 12) == 0) return true;
-    if (strncmp(path, "/memfd:", 7) == 0) {
-        if (strstr(path, "jit-cache") != nullptr || strstr(path, "boot") != nullptr) return false;
+    if (strncmp(path, "/dev/ashmem/dalvik-", 19) == 0) {
+        return true;
+    }
+    if (strncmp(path, "[anon:dalvik-", 13) == 0) {
+        if (strstr(path, "stack") != nullptr ||
+            strstr(path, "Signal") != nullptr ||
+            strstr(path, "LinearAlloc") != nullptr ||
+            strstr(path, "zygote") != nullptr ||
+            strstr(path, "space") != nullptr ||
+            strstr(path, "alloc") != nullptr ||
+            strstr(path, "mark") != nullptr ||
+            strstr(path, "bitmap") != nullptr ||
+            strstr(path, "card") != nullptr ||
+            strstr(path, "lock") != nullptr ||
+            strstr(path, "jit") != nullptr ||
+            strstr(path, "indirect") != nullptr ||
+            strstr(path, "large") != nullptr) {
+            return false;
+        }
         return true;
     }
     return false;
 }
 
+bool safeReadMemory(const void* addr, void* outBuf, size_t len, int pipeFds[2]) {
+    const uint8_t* src = static_cast<const uint8_t*>(addr);
+    size_t writtenTotal = 0;
+    while (writtenTotal < len) {
+        ssize_t w = write(pipeFds[1], src + writtenTotal, len - writtenTotal);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            // Drain any partial bytes written so pipe stays synchronized for next call.
+            if (writtenTotal > 0) {
+                uint8_t discard[128];
+                read(pipeFds[0], discard, writtenTotal);
+            }
+            return false;
+        }
+        writtenTotal += static_cast<size_t>(w);
+    }
+    uint8_t* dst = static_cast<uint8_t*>(outBuf);
+    size_t readTotal = 0;
+    while (readTotal < len) {
+        ssize_t r = read(pipeFds[0], dst + readTotal, len - readTotal);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return false;
+        }
+        readTotal += static_cast<size_t>(r);
+    }
+    return true;
+}
+
 bool matchesDexHeaderAtPage(const uint8_t* ptr, size_t regionRemaining) {
     if (regionRemaining < 0x70) return false;
-    // "dex\n03" (matches dex\n035, 037, 038, 039)
+    // "dex\n03" (matches dex\n035, 037, 038, 039, 040)
     if (ptr[0] != 0x64 || ptr[1] != 0x65 || ptr[2] != 0x78 || ptr[3] != 0x0A ||
-        ptr[4] != 0x30 || ptr[5] != 0x33 || ptr[7] != 0x00) {
+        ptr[4] != 0x30 || (ptr[5] != 0x33 && ptr[5] != 0x34) || ptr[7] != 0x00) {
         return false;
     }
     uint32_t fileSize = static_cast<uint32_t>(ptr[32]) |
@@ -332,6 +406,11 @@ int eraseInMemoryDexHeaders() {
     }
     close(fd);
 
+    int pipeFds[2] = {-1, -1};
+    if (pipe2(pipeFds, O_CLOEXEC) != 0) {
+        return 0;
+    }
+
     long rawPageSize = sysconf(_SC_PAGESIZE);
     size_t pageSize = (rawPageSize > 0) ? static_cast<size_t>(rawPageSize) : 4096u;
     int wipedCount = 0;
@@ -356,36 +435,40 @@ int eraseInMemoryDexHeaders() {
         if (parsed < 6) continue;
         if (end <= start) continue;
         size_t regionSize = static_cast<size_t>(end - start);
-        if (regionSize < pageSize || regionSize > 128u * 1024u * 1024u) continue;
+        if (regionSize < pageSize || regionSize > 64u * 1024u * 1024u) continue;
 
         const char* trimmedPath = pathBuf;
         while (*trimmedPath == ' ') ++trimmedPath;
-        if (!isCandidateDexAnonymousMap(perms, trimmedPath)) continue;
+        if (!isCandidateDexAnonymousMap(perms, offset, trimmedPath)) continue;
 
-        int origProt = 0;
-        if (perms[0] == 'r') origProt |= PROT_READ;
+        int origProt = PROT_READ;
         if (perms[1] == 'w') origProt |= PROT_WRITE;
-        if (perms[2] == 'x') origProt |= PROT_EXEC;
 
-        // Scan each page start inside this anonymous/memfd/ashmem region for a valid DEX header.
+        // Scan each page safely via kernel pipe copy so transient/unmapped/guard pages never SIGSEGV.
+        uint8_t hdrBuf[0x70];
         for (uintptr_t addr = static_cast<uintptr_t>(start);
              addr + pageSize <= static_cast<uintptr_t>(end);
              addr += pageSize) {
-            const uint8_t* pagePtr = reinterpret_cast<const uint8_t*>(addr);
             size_t rem = static_cast<size_t>(static_cast<uintptr_t>(end) - addr);
-            if (!matchesDexHeaderAtPage(pagePtr, rem)) continue;
+            if (!safeReadMemory(reinterpret_cast<const void*>(addr), hdrBuf, sizeof(hdrBuf), pipeFds)) {
+                break;
+            }
+            if (!matchesDexHeaderAtPage(hdrBuf, rem)) continue;
 
             if (mprotect(reinterpret_cast<void*>(addr), pageSize, PROT_READ | PROT_WRITE) == 0) {
                 uint8_t* rwPtr = reinterpret_cast<uint8_t*>(addr);
-                // Wipe magic (0..8), checksum+sha1 (8..32), and header_size (36..40) while preserving
-                // file_size (32..36) and table counts/offsets (40..112) so ART lookups remain intact.
-                memset(rwPtr, 0, 32);
-                memset(rwPtr + 36, 0, 4);
+                // Re-verify magic after mprotect, then wipe ONLY magic+checksum+sha1 (0..32).
+                // Preserve file_size (32..36) and header_size=0x70 (36..40) so ART never triggers SIGABRT.
+                if (rwPtr[0] == 0x64 && rwPtr[1] == 0x65 && rwPtr[2] == 0x78 && rwPtr[3] == 0x0A) {
+                    memset(rwPtr, 0, 32);
+                    ++wipedCount;
+                }
                 mprotect(reinterpret_cast<void*>(addr), pageSize, origProt);
-                ++wipedCount;
             }
         }
     }
+    close(pipeFds[0]);
+    close(pipeFds[1]);
     return wipedCount;
 }
 
@@ -400,11 +483,15 @@ int evaluateThreats(int flags) {
 }
 
 void* watchdogThreadMain(void*) {
+    unsigned int tick = 0;
     while (true) {
         usleep(400000);  // 400ms interval
+        ++tick;
         int flags = gArmedFlags.load(std::memory_order_acquire);
         if (flags == 0) continue;
-        if ((flags & kFlagAntiDump) != 0) {
+        // Wait ~6 seconds (15 ticks) after startup before wiping in-memory DEX magic bytes
+        // so ART BackgroundVerificationTask and initial multi-DEX verification complete safely.
+        if ((flags & kFlagAntiDump) != 0 && tick >= 15 && (tick % 10 == 5)) {
             eraseInMemoryDexHeaders();
         }
         int err = evaluateThreats(flags);
@@ -447,9 +534,6 @@ jint nativeArmAndCheck(JNIEnv* env, jclass, jint flags, jstring, jint op) {
     if (op == 1) {
         ensureWatchdogStarted();
     }
-    if ((combinedFlags & kFlagAntiDump) != 0) {
-        eraseInMemoryDexHeaders();
-    }
     int err = evaluateThreats(combinedFlags);
     if (err != 0) {
         gThreatDetected.store(true, std::memory_order_release);
@@ -472,7 +556,7 @@ jbyteArray nativeMixKey(JNIEnv* env, jclass, jbyteArray challengeArr, jbyteArray
     env->GetByteArrayRegion(mixArr, 0, mLen, reinterpret_cast<jbyte*>(mix.data()));
 
     int flags = gArmedFlags.load(std::memory_order_acquire);
-    int checkFlags = (flags != 0) ? flags : (kFlagDebugger | kFlagAntiDump);
+    int checkFlags = (flags != 0) ? flags : kFlagNativeProtection;
     bool poisoned = gThreatDetected.load(std::memory_order_acquire) || (evaluateThreats(checkFlags) != 0);
 
     uint8_t armor[32];
@@ -537,7 +621,10 @@ jbyteArray nativeMixKey(JNIEnv* env, jclass, jbyteArray challengeArr, jbyteArray
 jint nativeControl(JNIEnv*, jclass, jint op) {
     if (op == 1) {
         applyProcessHardening();
-        return eraseInMemoryDexHeaders();
+        if ((gArmedFlags.load(std::memory_order_acquire) & kFlagAntiDump) != 0) {
+            return eraseInMemoryDexHeaders();
+        }
+        return 0;
     }
     if (op == 2) {
         return evaluateThreats(gArmedFlags.load(std::memory_order_acquire));
@@ -571,6 +658,38 @@ void tryRegisterForClass(JNIEnv* env, const char* className) {
 
 }  // namespace
 
+extern "C" {
+
+JNIEXPORT jint JNICALL Java_com_dspro_core_DsProNative__1na(
+    JNIEnv* env, jclass cls, jint flags, jstring apkPath, jint op) {
+    return nativeArmAndCheck(env, cls, flags, apkPath, op);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_dspro_core_DsProNative__1nb(
+    JNIEnv* env, jclass cls, jbyteArray challengeArr, jbyteArray mixArr, jint domain) {
+    return nativeMixKey(env, cls, challengeArr, mixArr, domain);
+}
+
+JNIEXPORT jint JNICALL Java_com_dspro_core_DsProNative__1nc(
+    JNIEnv* env, jclass cls, jint op) {
+    return nativeControl(env, cls, op);
+}
+
+JNIEXPORT jint JNICALL Java_com_dspro_guard_DsProGuardNative__1na(
+    JNIEnv* env, jclass cls, jint flags, jstring apkPath, jint op) {
+    return nativeArmAndCheck(env, cls, flags, apkPath, op);
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_dspro_guard_DsProGuardNative__1nb(
+    JNIEnv* env, jclass cls, jbyteArray challengeArr, jbyteArray mixArr, jint domain) {
+    return nativeMixKey(env, cls, challengeArr, mixArr, domain);
+}
+
+JNIEXPORT jint JNICALL Java_com_dspro_guard_DsProGuardNative__1nc(
+    JNIEnv* env, jclass cls, jint op) {
+    return nativeControl(env, cls, op);
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     applyProcessHardening();
     JNIEnv* env = nullptr;
@@ -581,3 +700,6 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     tryRegisterForClass(env, "com/dspro/guard/DsProGuardNative");
     return JNI_VERSION_1_6;
 }
+
+}  // extern "C"
+

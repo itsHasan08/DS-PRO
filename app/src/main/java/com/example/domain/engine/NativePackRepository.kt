@@ -11,8 +11,6 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
@@ -23,18 +21,11 @@ class NativePackRepository(private val context: Context) {
     private val packDir: File
         get() = File(context.filesDir, PACK_DIR_NAME).apply { mkdirs() }
 
-    private val prefs
-        get() = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
     fun loadStatus(): NativePackStatus {
-        return readPackStatus(packDir, prefs.getString(KEY_LAST_URL, "").orEmpty())
+        return readPackStatus(packDir)
     }
 
     fun loadNativeBinaries(): Map<String, ByteArray> = loadPackBinaries(packDir)
-
-    fun saveLastDownloadUrl(url: String) {
-        prefs.edit().putString(KEY_LAST_URL, url.trim()).apply()
-    }
 
     fun clearPack(): NativePackStatus {
         clearPackDirectory(packDir)
@@ -47,14 +38,13 @@ class NativePackRepository(private val context: Context) {
             val tempFile = File.createTempFile("dspro_native_imp_", ".tmp", context.cacheDir)
             try {
                 context.contentResolver.openInputStream(uri)?.use { input ->
-                    copyLimited(input, tempFile, MAX_DOWNLOAD_BYTES)
+                    copyLimited(input, tempFile, MAX_IMPORT_BYTES)
                 } ?: error("Cannot read selected file.")
                 installFromFile(
                     packDir = packDir,
                     sourceFile = tempFile,
                     sourceLabel = displayName,
                     expectedSha256 = null,
-                    downloadUrl = prefs.getString(KEY_LAST_URL, "").orEmpty(),
                 )
             } finally {
                 tempFile.delete()
@@ -62,117 +52,7 @@ class NativePackRepository(private val context: Context) {
         }
     }
 
-    suspend fun downloadFromUrl(
-        rawUrl: String,
-        expectedSha256: String? = null,
-        onProgress: (Int, String) -> Unit = { _, _ -> },
-    ): Result<NativePackStatus> = withContext(Dispatchers.IO) {
-        runCatching {
-            val cleanUrl = rawUrl.trim()
-            require(cleanUrl.startsWith("https://", ignoreCase = true)) {
-                "Download URL must start with https://"
-            }
-            val parsedUrl = runCatching { URL(cleanUrl) }.getOrNull()
-                ?: error("Invalid HTTPS download URL.")
-            require(!parsedUrl.host.isNullOrBlank()) { "Download URL is missing a host." }
 
-            val cleanExpectedSha = expectedSha256?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            if (cleanExpectedSha != null) {
-                require(cleanExpectedSha.matches(Regex("^[0-9a-f]{64}$"))) {
-                    "Expected SHA-256 must be 64 hex characters."
-                }
-            }
-
-            onProgress(5, "Connecting to HTTPS server...")
-            val tempFile = File.createTempFile("dspro_native_dl_", ".tmp", context.cacheDir)
-            try {
-                downloadHttpsFollowRedirects(cleanUrl, tempFile, onProgress)
-                onProgress(90, "Verifying ELF & JNI exports...")
-                val status = installFromFile(
-                    packDir = packDir,
-                    sourceFile = tempFile,
-                    sourceLabel = parsedUrl.host,
-                    expectedSha256 = cleanExpectedSha,
-                    downloadUrl = cleanUrl,
-                )
-                saveLastDownloadUrl(cleanUrl)
-                onProgress(100, "Native C++ Engine installed.")
-                status
-            } finally {
-                tempFile.delete()
-            }
-        }
-    }
-
-    private fun downloadHttpsFollowRedirects(
-        startUrl: String,
-        destFile: File,
-        onProgress: (Int, String) -> Unit,
-    ) {
-        var currentUrl = startUrl
-        var connection: HttpURLConnection? = null
-        try {
-            for (hop in 0..MAX_REDIRECTS) {
-                require(currentUrl.startsWith("https://", ignoreCase = true)) {
-                    "Blocked insecure HTTP redirect."
-                }
-                val conn = (URL(currentUrl).openConnection() as? HttpURLConnection)
-                    ?: error("Unsupported URL protocol.")
-                connection = conn
-                conn.instanceFollowRedirects = false
-                conn.connectTimeout = 15_000
-                conn.readTimeout = 30_000
-                conn.setRequestProperty("Accept", "application/octet-stream, application/zip, */*")
-                conn.setRequestProperty("User-Agent", "DS-PRO-NativeManager/1.0")
-                val code = conn.responseCode
-                if (code in listOf(301, 302, 303, 307, 308)) {
-                    val location = conn.getHeaderField("Location").orEmpty().trim()
-                    conn.disconnect()
-                    connection = null
-                    require(location.isNotEmpty()) { "Redirect response missing Location header." }
-                    currentUrl = URL(URL(currentUrl), location).toString()
-                    continue
-                }
-                require(code in 200..299) { "Server returned HTTP $code." }
-                val totalLen = conn.contentLengthLong
-                if (totalLen > MAX_DOWNLOAD_BYTES) {
-                    error("File exceeds maximum allowed 80 MB limit.")
-                }
-                conn.inputStream.use { rawIn ->
-                    BufferedInputStream(rawIn, 64 * 1024).use { input ->
-                        BufferedOutputStream(FileOutputStream(destFile), 64 * 1024).use { output ->
-                            val buf = ByteArray(64 * 1024)
-                            var downloaded = 0L
-                            var lastPct = 5
-                            while (true) {
-                                val n = input.read(buf)
-                                if (n <= 0) break
-                                downloaded += n
-                                if (downloaded > MAX_DOWNLOAD_BYTES) {
-                                    error("Download exceeds maximum allowed 80 MB limit.")
-                                }
-                                output.write(buf, 0, n)
-                                val pct = if (totalLen > 0L) {
-                                    (10 + ((downloaded * 75L) / totalLen).toInt()).coerceIn(10, 85)
-                                } else {
-                                    (lastPct + 3).coerceAtMost(82)
-                                }
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    onProgress(pct, "Downloading (${formatBytes(downloaded)})...")
-                                }
-                            }
-                            output.flush()
-                        }
-                    }
-                }
-                return
-            }
-            error("Too many redirects while downloading native pack.")
-        } finally {
-            connection?.disconnect()
-        }
-    }
 
     private fun resolveDisplayName(uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -214,11 +94,8 @@ class NativePackRepository(private val context: Context) {
         const val NATIVE_SO_LIBRARY_NAME = "dspro_native"
         const val NATIVE_ENGINE_MARKER = "DSPRO_NATIVE_ENGINE_V1"
         private const val META_FILE = "native_pack_meta.json"
-        private const val PREFS_NAME = "dspro_native_prefs"
-        private const val KEY_LAST_URL = "last_download_url"
-        private const val MAX_DOWNLOAD_BYTES = 80L * 1024L * 1024L
+        private const val MAX_IMPORT_BYTES = 80L * 1024L * 1024L
         private const val MAX_SINGLE_SO_BYTES = 24 * 1024 * 1024
-        private const val MAX_REDIRECTS = 5
 
         val SUPPORTED_ABIS = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
@@ -262,7 +139,6 @@ class NativePackRepository(private val context: Context) {
             sourceFile: File,
             sourceLabel: String,
             expectedSha256: String? = null,
-            downloadUrl: String = "",
         ): NativePackStatus {
             require(sourceFile.exists() && sourceFile.length() > 64) {
                 "Selected native file is empty or missing."
@@ -366,12 +242,11 @@ class NativePackRepository(private val context: Context) {
             val metaText = buildMetaJson(
                 sourceLabel = sourceLabel,
                 installedAt = now,
-                downloadUrl = downloadUrl,
                 finalAbis = finalAbis,
             )
             File(packDir, META_FILE).writeText(metaText, Charsets.UTF_8)
 
-            return readPackStatus(packDir, downloadUrl)
+            return readPackStatus(packDir)
         }
 
         fun loadPackBinaries(packDir: File): Map<String, ByteArray> {
@@ -386,18 +261,14 @@ class NativePackRepository(private val context: Context) {
             return out
         }
 
-        fun readPackStatus(packDir: File, lastDownloadUrl: String = ""): NativePackStatus {
+        fun readPackStatus(packDir: File): NativePackStatus {
             val binaries = loadPackBinaries(packDir)
             if (binaries.isEmpty()) {
-                return NativePackStatus(
-                    isInstalled = false,
-                    lastDownloadUrl = lastDownloadUrl,
-                )
+                return NativePackStatus(isInstalled = false)
             }
             val metaFile = File(packDir, META_FILE)
             var sourceLabel = "Local Pack"
             var installedAt = 0L
-            var savedUrl = lastDownloadUrl
             if (metaFile.isFile) {
                 runCatching {
                     val raw = metaFile.readText(Charsets.UTF_8)
@@ -406,9 +277,6 @@ class NativePackRepository(private val context: Context) {
                     }
                     extractJsonLong(raw, "installedAt")?.let {
                         installedAt = it
-                    }
-                    if (savedUrl.isBlank()) {
-                        extractJsonString(raw, "downloadUrl")?.let { savedUrl = it }
                     }
                 }
             }
@@ -419,7 +287,6 @@ class NativePackRepository(private val context: Context) {
                 totalBytes = totalBytes,
                 sourceLabel = sourceLabel,
                 installedTimestampMs = installedAt,
-                lastDownloadUrl = savedUrl,
             )
         }
 
@@ -447,13 +314,11 @@ class NativePackRepository(private val context: Context) {
         private fun buildMetaJson(
             sourceLabel: String,
             installedAt: Long,
-            downloadUrl: String,
             finalAbis: Map<String, ByteArray>,
         ): String = buildString {
             appendLine("{")
             appendLine("""  "sourceLabel": "${escapeJson(sourceLabel)}",""")
             appendLine("""  "installedAt": $installedAt,""")
-            appendLine("""  "downloadUrl": "${escapeJson(downloadUrl)}",""")
             appendLine("""  "abis": {""")
             val entries = finalAbis.entries.toList()
             entries.forEachIndexed { idx, (abi, bytes) ->

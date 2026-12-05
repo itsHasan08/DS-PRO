@@ -24,18 +24,17 @@ data class ProtectionConfig(
     val antiScreenshot: Boolean = false,
     val antiTampering: Boolean = false,
     val antiDump: Boolean = false,
-    val dexIntegrityProtection: Boolean = false,
+    val apkVerify: Boolean = false,
     val assistEncrypt: Boolean = false,
     val deviceCertificate: Boolean = false,
 
-    // DS PRO Core & Binary Hardening (DEX/String/Resource encryption, CFO, AXML/DEX hardening)
+    // DS PRO Core & Binary Hardening (DEX/String/Resource encryption, C+ Guard, AXML/DEX hardening)
     val dsProDexEncryption: Boolean = false,
     val stringEncryption: Boolean = false,
-    val controlFlowObfuscation: Boolean = false,
+    val nativeProtection: Boolean = false,
     val resourceEncryption: Boolean = false,
     val disableDebuggable: Boolean = false,
     val stripDexDebug: Boolean = false,
-    val nativeProtection: Boolean = false,
 ) {
     val requiresRuntimeGuard: Boolean
         get() = detectRoot ||
@@ -43,7 +42,6 @@ data class ProtectionConfig(
             antiScreenshot ||
             antiTampering ||
             antiDump ||
-            dexIntegrityProtection ||
             deviceCertificate
 
     val requiresAssetVault: Boolean
@@ -62,16 +60,15 @@ data class ProtectionConfig(
             antiScreenshot,
             antiTampering,
             antiDump,
-            dexIntegrityProtection,
+            apkVerify,
             assistEncrypt,
             deviceCertificate,
             dsProDexEncryption,
             stringEncryption,
-            controlFlowObfuscation,
+            nativeProtection,
             resourceEncryption,
             disableDebuggable,
             stripDexDebug,
-            nativeProtection,
         ).count { it }
 
     fun activeCountFor(section: ProtectionSection): Int = when (section) {
@@ -81,7 +78,7 @@ data class ProtectionConfig(
             antiScreenshot,
             antiTampering,
             antiDump,
-            dexIntegrityProtection,
+            apkVerify,
             assistEncrypt,
             deviceCertificate,
         ).count { it }
@@ -89,7 +86,7 @@ data class ProtectionConfig(
         ProtectionSection.BINARY_HARDENING -> listOf(
             dsProDexEncryption,
             stringEncryption,
-            controlFlowObfuscation,
+            nativeProtection,
             resourceEncryption,
             disableDebuggable,
             stripDexDebug,
@@ -104,7 +101,6 @@ data class NativePackStatus(
     val totalBytes: Long = 0L,
     val sourceLabel: String = "",
     val installedTimestampMs: Long = 0L,
-    val lastDownloadUrl: String = "",
 )
 
 @Immutable
